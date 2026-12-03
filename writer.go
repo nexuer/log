@@ -7,29 +7,6 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-var Discard = writerWrapper{Writer: io.Discard}
-
-type writerWrapper struct {
-	io.Writer
-}
-
-func (w writerWrapper) Close() error {
-	return nil
-}
-
-// addWriteCloser preserves an io.WriteCloser and otherwise adds a no-op Close.
-func addWriteCloser(w io.Writer) io.WriteCloser {
-	if w == nil {
-		return nil
-	}
-	switch nw := w.(type) {
-	case io.WriteCloser:
-		return nw
-	default:
-		return writerWrapper{w}
-	}
-}
-
 type multiWriter struct {
 	writers []io.Writer
 }

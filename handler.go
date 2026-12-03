@@ -567,7 +567,7 @@ func (h *commonHandler) replaceBuiltIn(ctx context.Context, field Field) Field {
 func (h *commonHandler) writeRecord(w io.Writer, state *handleState) error {
 	state.appendByte('\n')
 
-	if w == nil || w == io.Discard || w == Discard {
+	if w == nil || w == io.Discard {
 		return nil
 	}
 

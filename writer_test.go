@@ -35,10 +35,11 @@ func (b *closeBuffer) Close() error {
 func TestMultiWriterWritesAndClosesAll(t *testing.T) {
 	first := &closeBuffer{}
 	second := &closeBuffer{}
-	logger := New(MultiWriter(first, second))
+	w := MultiWriter(first, second)
+	logger := New(w)
 
 	logger.Info("hello")
-	if err := logger.Close(); err != nil {
+	if err := w.(io.Closer).Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -57,10 +58,11 @@ func TestMultiWriterWritesAndClosesAll(t *testing.T) {
 func TestTryMultiWriterWritesAll(t *testing.T) {
 	first := &closeBuffer{}
 	second := &closeBuffer{}
-	logger := New(TryMultiWriter(StrategyFirst, first, second))
+	w := TryMultiWriter(StrategyFirst, first, second)
+	logger := New(w)
 
 	logger.Info("hello")
-	if err := logger.Close(); err != nil {
+	if err := w.(io.Closer).Close(); err != nil {
 		t.Fatal(err)
 	}
 

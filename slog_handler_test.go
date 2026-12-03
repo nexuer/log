@@ -90,7 +90,7 @@ func TestNewSlogHandlerIsSnapshot(t *testing.T) {
 	native := New(&before, Json()).SetLevel(LevelInfo)
 	logger := slog.New(NewSlogHandler(native))
 
-	native.SetOutput(&after).SetLevel(LevelError).SetHandler(Text())
+	native.SetWriter(&after).SetLevel(LevelError).SetHandler(Text())
 	logger.Info("snapshot")
 
 	want := `{"level":"INFO","msg":"snapshot"}` + "\n"

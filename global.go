@@ -60,10 +60,6 @@ func Default() *Logger {
 	return defaultLogger.Load().logger
 }
 
-func Close() error {
-	return defaultLogger.Load().logger.Close()
-}
-
 // Debug logs a message at debug level.
 func Debug(args ...any) {
 	defaultLogger.Load().global.Debug(args...)

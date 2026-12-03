@@ -35,15 +35,16 @@ type Logger struct {
 	ctx     context.Context
 	level   Level
 	handler Handler
-	w       io.WriteCloser
+	w       io.Writer
 }
 
+// New creates a Logger that writes to w. The caller manages the lifetime of w.
 func New(w io.Writer, h ...Handler) *Logger {
 	if w == nil {
 		w = io.Discard
 	}
 	l := &Logger{
-		w: addWriteCloser(w),
+		w: w,
 	}
 	if len(h) > 0 && h[0] != nil {
 		l.handler = h[0]
@@ -62,20 +63,8 @@ func (l *Logger) clone() *Logger {
 	}
 }
 
-func (l *Logger) Close() error {
-	if l.w == nil {
-		return nil
-	}
-	return l.w.Close()
-}
-
 func (l *Logger) Writer() io.Writer {
-	switch w := l.w.(type) {
-	case writerWrapper:
-		return w.Writer
-	default:
-		return l.w
-	}
+	return l.w
 }
 
 func (l *Logger) Context() context.Context {
@@ -92,13 +81,10 @@ func (l *Logger) SetLevel(level Level) *Logger {
 	return l
 }
 
-// SetOutput set the current io.Writer
+// SetWriter sets the current io.Writer. The caller manages its lifetime.
 // Note: This is not concurrency-safe.
-func (l *Logger) SetOutput(w io.Writer) *Logger {
-	if l.Writer() == w {
-		return l
-	}
-	l.w = addWriteCloser(w)
+func (l *Logger) SetWriter(w io.Writer) *Logger {
+	l.w = w
 	return l
 }
 
