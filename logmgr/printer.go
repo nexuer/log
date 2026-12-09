@@ -42,6 +42,11 @@ func NewPrinter(logger *log.Logger) Printer {
 	return Printer{shared: ml}
 }
 
+// IsZero reports whether p is an uninitialized zero-value Printer.
+func (p Printer) IsZero() bool {
+	return p.shared == nil
+}
+
 // WithContext returns a lightweight context-bound view of p.
 // The returned view does not expose WithContext, preventing chained derivations,
 // while still observing [Scope.Apply] configuration updates.

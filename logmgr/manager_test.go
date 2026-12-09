@@ -130,6 +130,9 @@ func TestPrinterBasicContextAndCallerLine(t *testing.T) {
 
 	// Zero-value Printer and its contextView are no-op and never panic.
 	var zero Printer
+	if !zero.IsZero() || p.IsZero() {
+		t.Fatalf("IsZero mismatch: zero=%v, p=%v", zero.IsZero(), p.IsZero())
+	}
 	zero.Info("ignored")
 	zero.WithContext(ctx1).Info("ignored")
 
