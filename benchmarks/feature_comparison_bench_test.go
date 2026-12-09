@@ -24,7 +24,7 @@ func textComparisonCases(withFields bool) []comparisonCase {
 		return []comparisonCase{
 			{"Nexuer", func() func() {
 				logger := newNexuerTextLogger()
-				return func() { logger.InfoS(getMessage(0)) }
+				return func() { logger.Infow(getMessage(0)) }
 			}},
 			{"Zap", func() func() {
 				logger := newZapTextLogger(zap.DebugLevel)
@@ -55,7 +55,7 @@ func textComparisonCases(withFields bool) []comparisonCase {
 	return []comparisonCase{
 		{"Nexuer", func() func() {
 			logger := newNexuerTextLogger()
-			return func() { logger.InfoS(getMessage(0), nexuerFields...) }
+			return func() { logger.Infow(getMessage(0), nexuerFields...) }
 		}},
 		{"Zap", func() func() {
 			logger := newZapTextLogger(zap.DebugLevel)
@@ -100,7 +100,7 @@ func BenchmarkComparisonSlogFeatures(b *testing.B) {
 			}},
 			{"NexuerJSON", func() func() {
 				logger := newNexuerLogger().WithGroup("request").With("id", "req-1")
-				return func() { logger.InfoS(getMessage(0), "status", 200, "ok", true) }
+				return func() { logger.Infow(getMessage(0), "status", 200, "ok", true) }
 			}},
 		})
 	})
@@ -120,9 +120,9 @@ func BenchmarkComparisonSlogFeatures(b *testing.B) {
 					logger.LogAttrs(ctx, slog.LevelInfo, getMessage(0), slog.Int("status", 200), slog.Bool("ok", true))
 				}
 			}},
-			{"NexuerJSON/InfoS", func() func() {
+			{"NexuerJSON/Infow", func() func() {
 				logger := newNexuerLogger().With(slog.String("request_id", "req-1"))
-				return func() { logger.InfoS(getMessage(0), slog.Int("status", 200), slog.Bool("ok", true)) }
+				return func() { logger.Infow(getMessage(0), slog.Int("status", 200), slog.Bool("ok", true)) }
 			}},
 		})
 	})

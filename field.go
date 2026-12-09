@@ -1,8 +1,36 @@
 package log
 
 import (
-	"log/slog"
+	"context"
 	"time"
+)
+
+// 字段保留与丢弃规则：
+//
+//  1. 显式零值一律保留：
+//     带有有效 Key 的零值字段（如 ""、0、false、nil）均完整保留，不作静默过滤。
+//  2. 空分组（Empty Group）静默丢弃：
+//     不含任何有效子字段的分组（如 Group("g") 或嵌套空组），在写入 Record 及
+//     Valuer 延迟求值后均静默丢弃；同理，WithGroup 在没有实际输出字段时不产生空对象。
+//  3. 匿名分组内联展开：
+//     Key 为空的非空分组（Group("", fields...)）不会被丢弃，其子字段会直接平铺到当前层级。
+//  4. 弱类型非法参数兜底转换：
+//     变长参数中缺失配对值或非字符串 Key 不会静默丢失，统一转换为 "!BADKEY" 字段保留。
+
+// Keys for "built-in" attributes.
+const (
+	// LevelKey is the key used by the built-in handlers for the level
+	// of the log call.
+	LevelKey = "level"
+	// MessageKey is the key used by the built-in handlers for the
+	// message of the log call. The associated value is a string.
+	MessageKey = "msg"
+	// NameKey is the key used by the built-in handlers for the logger name.
+	NameKey = "logger"
+	// ErrKey is the key used by the built-in handlers for the error message.
+	ErrKey = "error"
+
+	badKey = "!BADKEY"
 )
 
 // Reference: https://github.com/golang/go/blob/master/src/log/slog/attr.go
@@ -12,28 +40,28 @@ type Field struct {
 	Value Value
 }
 
-// String returns an Attr for a string value.
+// String returns an Field for a string value.
 func String(key, value string) Field {
 	return Field{key, StringValue(value)}
 }
 
-// Int converts an int to an int64 and returns
-// an Attr with that value.
-func Int(key string, value int) Field {
-	return Int64(key, int64(value))
-}
-
-// Int64 returns a Field for an int64.
+// Int64 returns an Field for an int64.
 func Int64(key string, value int64) Field {
 	return Field{key, Int64Value(value)}
 }
 
-// Uint64 returns a Field for a uint64.
+// Int converts an int to an int64 and returns
+// an Field with that value.
+func Int(key string, value int) Field {
+	return Int64(key, int64(value))
+}
+
+// Uint64 returns an Attr for a uint64.
 func Uint64(key string, v uint64) Field {
 	return Field{key, Uint64Value(v)}
 }
 
-// Float64 returns a Field for a floating-point number.
+// Float64 returns an Attr for a floating-point number.
 func Float64(key string, v float64) Field {
 	return Field{key, Float64Value(v)}
 }
@@ -43,24 +71,48 @@ func Bool(key string, v bool) Field {
 	return Field{key, BoolValue(v)}
 }
 
-// Err returns a Field for an error using the standard error key.
-// A nil error returns an empty field and is not emitted.
-func Err(err error) Field {
-	if err == nil {
-		return Field{}
-	}
-	return String(ErrKey, err.Error())
-}
-
 // Time returns an Attr for a [time.Time].
 // It discards the monotonic portion.
 func Time(key string, v time.Time) Field {
 	return Field{key, TimeValue(v)}
 }
 
+func FormatTime(key string, v time.Time, layout string) Field {
+	return Field{key, FormatTimeValue(v, layout)}
+}
+
+// Timestamp returns a lazy [Field] that evaluates to the current local time
+// for each log record, formatted with layout (or [DefaultTimeFormat] when omitted/empty).
+func Timestamp(key string, layout ...string) Field {
+	var l string
+	if len(layout) > 0 {
+		l = layout[0]
+	}
+	return Field{Key: key, Value: ValuerValue(timestampValuer(l))}
+}
+
 // Duration returns an Attr for a [time.Duration].
 func Duration(key string, v time.Duration) Field {
 	return Field{key, DurationValue(v)}
+}
+
+func Caller(key string, skip int) Field {
+	return Field{key, callerValue(skip)}
+}
+
+func FullCaller(key string, skip int) Field {
+	return Field{key, fullCallerValue(skip)}
+}
+
+// Stack returns a [Field] capturing the full call stack after skipping skip frames.
+func Stack(key string, skip int) Field {
+	return Field{Key: key, Value: stackValue(skip, 0)}
+}
+
+// StackN returns a [Field] capturing up to nFrames stack frames after skipping skip frames.
+// If nFrames <= 0, the entire call stack is captured.
+func StackN(key string, skip, nFrames int) Field {
+	return Field{Key: key, Value: stackValue(skip, nFrames)}
 }
 
 // Group returns an Attr for a Group [Value].
@@ -70,13 +122,50 @@ func Duration(key string, v time.Duration) Field {
 // Use Group to collect several key-value pairs under a single
 // key on a log line, or as the result of LogValue
 // in order to log a single value as multiple Attrs.
-func Group(key string, kvs ...any) Field {
-	return Field{key, GroupValue(kvsToFieldSlice(kvs)...)}
+func Group(key string, args ...any) Field {
+	return Field{key, GroupValue(argsToFieldSlice(args)...)}
 }
 
-// Dynamic returns a Field whose value is evaluated for each log record.
-func Dynamic(key string, v Valuer) Field {
-	return Field{Key: key, Value: ValuerValue(v)}
+func argsToFieldSlice(args []any) []Field {
+	var (
+		field  Field
+		fields []Field
+	)
+	for len(args) > 0 {
+		field, args = argsToField(args)
+		fields = append(fields, field)
+	}
+	return fields
+}
+
+// GroupFields returns an Attr for a Group [Value]
+// consisting of the given Attrs.
+//
+// GroupFields is a more efficient version of [Group]
+// that accepts only [Attr] values.
+func GroupFields(key string, fields ...Field) Field {
+	return Field{key, GroupValue(fields...)}
+}
+
+// Err returns a Field for an error using the standard error key.
+func Err(err error) Field {
+	return NamedErr(ErrKey, err)
+}
+
+func NamedErr(key string, err error) Field {
+	return Field{
+		Key:   key,
+		Value: ErrorValue(err),
+	}
+}
+
+// Lazy returns a [Field] whose value is evaluated on each log record.
+// For types implementing [Valuer], [Any] or [Logger.With] already evaluates them lazily.
+func Lazy(key string, fn func(context.Context) Value) Field {
+	if fn == nil {
+		return Field{Key: key}
+	}
+	return Field{Key: key, Value: ValuerValue(ValuerFunc(fn))}
 }
 
 // Any returns an Attr for the supplied value.
@@ -85,49 +174,10 @@ func Any(key string, value any) Field {
 	return Field{key, AnyValue(value)}
 }
 
-// Fields converts key-value pairs to Fields using the same rules as Logger.With.
-// An argument without a matching value is emitted with the key "<BAD_KEY>".
+// Fields converts alternating key-value pairs, [Field] values, and [slog.Attr]
+// values into a slice of [Field] using the same rules as [Logger.With].
 func Fields(kvs ...any) []Field {
-	return kvsToFieldSlice(kvs)
-}
-
-const badKey = "<BAD_KEY>"
-
-func kvsToFieldSlice(kvs []any) []Field {
-	var (
-		field  Field
-		fields []Field
-	)
-	for len(kvs) > 0 {
-		field, kvs = kvsToField(kvs)
-		fields = append(fields, field)
-	}
-	return fields
-}
-
-// kvsToField turns a prefix of the nonempty args slice into an Attr
-// and returns the unconsumed portion of the slice.
-// If args[0] is an Attr, it returns it.
-// If args[0] is a string, it treats the first two elements as
-// a key-value pair.
-// Otherwise, it treats args[0] as a value with a missing key.
-func kvsToField(kvs []any) (Field, []any) {
-	switch x := kvs[0].(type) {
-	case string:
-		if len(kvs) == 1 {
-			return String(badKey, x), nil
-		}
-		return Any(x, kvs[1]), kvs[2:]
-
-	case Field:
-		return x, kvs[1:]
-
-	case slog.Attr:
-		return slogAttrToField(x), kvs[1:]
-
-	default:
-		return Any(badKey, x), kvs[1:]
-	}
+	return argsToFieldSlice(kvs)
 }
 
 // Equal reports whether a and b have equal keys and values.

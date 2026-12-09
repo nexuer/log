@@ -15,60 +15,63 @@ import (
 type manager struct {
 	initOptions []Option
 	name        string
-	mu          sync.RWMutex
-	scopes      map[string]*Scope
-	closed      bool // protected by mu
+	flags       *flags
+	syncGlobal  bool
+
+	mu     sync.RWMutex
+	scopes map[string]*Scope
+	closed bool
 }
 
-// newManager creates a manager with a default scope named after name.
-func newManager(name string, opts ...Option) (*manager, error) {
+func newManager(name string, fl *flags, syncGlobal bool, opts ...Option) (*manager, error) {
 	m := &manager{
 		name:        name,
 		initOptions: append([]Option(nil), opts...),
+		flags:       fl,
+		syncGlobal:  syncGlobal,
 		scopes:      make(map[string]*Scope),
 	}
-	// add default scope
-	_, err := m.register(name, true)
-	if err != nil {
+	if _, err := m.register(name, true); err != nil {
 		return nil, err
 	}
 	return m, nil
 }
 
-func (m *manager) isDefaultScope(name string) bool {
-	return m.name == name
-}
-
 func (m *manager) flagConfigs(name string) []*config {
-	return []*config{defaultFlags.config, defaultFlags.set[""], defaultFlags.set[name]}
+	if m.flags == nil {
+		return nil
+	}
+	return []*config{m.flags.config, m.flags.set[""], m.flags.set[name]}
 }
 
-func (m *manager) Lookup(name ...string) (*Scope, bool) {
-	key := m.name
-	if len(name) > 0 {
-		key = name[0]
-	}
+func (m *manager) lookupScope(name string) (*Scope, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	scope, ok := m.scopes[key]
+	scope, ok := m.scopes[name]
 	return scope, ok
 }
 
-func (m *manager) Get(name ...string) (*Scope, error) {
+func (m *manager) getScope(name ...string) (*Scope, error) {
 	key := m.name
 	if len(name) > 0 {
 		key = name[0]
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	scope, ok := m.scopes[key]
+	scope, ok := m.lookupScope(key)
 	if !ok {
 		return nil, fmt.Errorf("logmgr: no such scope: %q", key)
 	}
 	return scope, nil
 }
 
-func (m *manager) Register(name string, opts ...Option) (*Scope, error) {
+func (m *manager) logger(name ...string) Printer {
+	scope, err := m.getScope()
+	if err != nil {
+		panic(err)
+	}
+	return scope.Logger(name...)
+}
+
+func (m *manager) registerScope(name string, opts ...Option) (*Scope, error) {
 	return m.register(name, false, opts...)
 }
 
@@ -78,13 +81,10 @@ func (m *manager) register(name string, isDefault bool, opts ...Option) (*Scope,
 	if m.closed {
 		return nil, errors.New("logmgr: closed")
 	}
-
 	if name == "" {
 		return nil, errors.New("logmgr: scope name is empty")
 	}
-
-	_, ok := m.scopes[name]
-	if ok {
+	if _, ok := m.scopes[name]; ok {
 		return nil, fmt.Errorf("logmgr: duplicate scope %s", name)
 	}
 	scope := newScope(m, name, isDefault, opts...)
@@ -96,19 +96,16 @@ func (m *manager) scopeOpts(opts ...Option) []Option {
 	if len(opts) == 0 {
 		return m.initOptions
 	}
-
 	if len(m.initOptions) == 0 {
 		return opts
 	}
-
 	scopeOpts := make([]Option, 0, len(m.initOptions)+len(opts))
 	scopeOpts = append(scopeOpts, m.initOptions...)
 	scopeOpts = append(scopeOpts, opts...)
 	return scopeOpts
 }
 
-// Scopes returns a snapshot of all registered scopes sorted by name.
-func (m *manager) Scopes() []*Scope {
+func (m *manager) listScopes() []*Scope {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	scopes := make([]*Scope, 0, len(m.scopes))
@@ -119,25 +116,24 @@ func (m *manager) Scopes() []*Scope {
 	return scopes
 }
 
-// Remove releases a scope or selected loggers.
-func (m *manager) Remove(scope string, logger ...string) error {
+func (m *manager) remove(scope string, loggers ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.scopes[scope]
 	if s == nil {
 		return nil
 	}
-	if s.isDefault && len(logger) == 0 {
+	if s.isDefault && len(loggers) == 0 {
 		return errors.New("logmgr: cannot remove default scope")
 	}
-	writers := s.takeWriters(logger)
-	if len(logger) == 0 {
+	writers := s.takeWriters(loggers)
+	if len(loggers) == 0 {
 		delete(m.scopes, scope)
 	}
 	return closeWriters(writers)
 }
 
-func (m *manager) Close() error {
+func (m *manager) close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {

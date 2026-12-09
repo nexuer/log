@@ -2,6 +2,7 @@ package benchmarks
 
 import (
 	"io"
+	stdlog "log"
 	"log/slog"
 	"testing"
 
@@ -83,11 +84,15 @@ func disabledComparisonCases() []comparisonCase {
 	return []comparisonCase{
 		{"Nexuer", func() func() {
 			logger := newDisabledNexuerLogger()
-			return func() { logger.InfoS(getMessage(0)) }
+			return func() { logger.Infow(getMessage(0)) }
 		}},
 		{"Zap", func() func() {
 			logger := newZapLogger(zap.ErrorLevel)
 			return func() { logger.Info(getMessage(0)) }
+		}},
+		{"ZapSugared", func() func() {
+			logger := newZapLogger(zap.ErrorLevel).Sugar()
+			return func() { logger.Infow(getMessage(0)) }
 		}},
 		{"Zerolog", func() func() {
 			logger := newDisabledZerolog()
@@ -112,11 +117,19 @@ func messageComparisonCases() []comparisonCase {
 	return []comparisonCase{
 		{"Nexuer", func() func() {
 			logger := newNexuerLogger()
-			return func() { logger.InfoS(getMessage(0)) }
+			return func() { logger.Infow(getMessage(0)) }
 		}},
 		{"Zap", func() func() {
 			logger := newZapLogger(zap.DebugLevel)
 			return func() { logger.Info(getMessage(0)) }
+		}},
+		{"ZapSugared", func() func() {
+			logger := newZapLogger(zap.DebugLevel).Sugar()
+			return func() { logger.Infow(getMessage(0)) }
+		}},
+		{"StdlibLog", func() func() {
+			logger := stdlog.New(io.Discard, "", stdlog.LstdFlags)
+			return func() { logger.Print(getMessage(0)) }
 		}},
 		{"Zerolog", func() func() {
 			logger := newZerolog()
@@ -141,11 +154,15 @@ func accumulatedComparisonCases() []comparisonCase {
 	return []comparisonCase{
 		{"Nexuer", func() func() {
 			logger := newNexuerLogger().With(fakeNexuerLogKvs()...)
-			return func() { logger.InfoS(getMessage(0)) }
+			return func() { logger.Infow(getMessage(0)) }
 		}},
 		{"Zap", func() func() {
 			logger := newZapLogger(zap.DebugLevel).With(fakeFields()...)
 			return func() { logger.Info(getMessage(0)) }
+		}},
+		{"ZapSugared", func() func() {
+			logger := newZapLogger(zap.DebugLevel).Sugar().With(fakeSugarFields()...)
+			return func() { logger.Infow(getMessage(0)) }
 		}},
 		{"Zerolog", func() func() {
 			logger := fakeZerologContext(newZerolog().With()).Logger()
@@ -172,12 +189,17 @@ func callsiteComparisonCases() []comparisonCase {
 		{"Nexuer", func() func() {
 			logger := newNexuerLogger()
 			fields := fakeNexuerLogKvs()
-			return func() { logger.InfoS(getMessage(0), fields...) }
+			return func() { logger.Infow(getMessage(0), fields...) }
 		}},
 		{"Zap", func() func() {
 			logger := newZapLogger(zap.DebugLevel)
 			fields := fakeFields()
 			return func() { logger.Info(getMessage(0), fields...) }
+		}},
+		{"ZapSugared", func() func() {
+			logger := newZapLogger(zap.DebugLevel).Sugar()
+			fields := fakeSugarFields()
+			return func() { logger.Infow(getMessage(0), fields...) }
 		}},
 		{"Zerolog", func() func() {
 			logger := newZerolog()
@@ -233,6 +255,7 @@ func writerComparisonCases() []writerCase {
 	return []writerCase{
 		{"Nexuer", newNexuerWriterCall},
 		{"Zap", newZapWriterCall},
+		{"ZapSugared", newZapSugaredWriterCall},
 		{"Zerolog", newZerologWriterCall},
 		{"Phuslu", newPhusluWriterCall},
 		{"Slog", newSlogWriterCall},
@@ -241,11 +264,11 @@ func writerComparisonCases() []writerCase {
 }
 
 func newNexuerWriterCall(w io.Writer, withFields bool) func() {
-	logger := nlog.New(w, nlog.Json())
+	logger := nlog.New(nlog.WithWriter(w), nlog.WithHandler(nlog.NewJSONHandler(nil)))
 	if withFields {
-		return func() { logger.InfoS(getMessage(0), "request_id", "req-1", "status", 200, "ok", true) }
+		return func() { logger.Infow(getMessage(0), "request_id", "req-1", "status", 200, "ok", true) }
 	}
-	return func() { logger.InfoS(getMessage(0)) }
+	return func() { logger.Infow(getMessage(0)) }
 }
 
 func newZapWriterCall(w io.Writer, withFields bool) func() {
@@ -258,6 +281,18 @@ func newZapWriterCall(w io.Writer, withFields bool) func() {
 		}
 	}
 	return func() { logger.Info(getMessage(0)) }
+}
+
+func newZapSugaredWriterCall(w io.Writer, withFields bool) func() {
+	ec := zap.NewProductionEncoderConfig()
+	ws := zapcore.AddSync(w)
+	logger := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(ec), ws, zap.DebugLevel)).Sugar()
+	if withFields {
+		return func() {
+			logger.Infow(getMessage(0), "request_id", "req-1", "status", 200, "ok", true)
+		}
+	}
+	return func() { logger.Infow(getMessage(0)) }
 }
 
 func newZerologWriterCall(w io.Writer, withFields bool) func() {

@@ -1,124 +1,212 @@
-# log
+# nexuer/log
 
-[English](./README.md) · [API 文档](https://pkg.go.dev/github.com/nexuer/log) · [logmgr](./logmgr/README.zh-CN.md)
+[![Go Reference](https://pkg.go.dev/badge/github.com/nexuer/log.svg)](https://pkg.go.dev/github.com/nexuer/log)
+[![Go Version](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go)](https://go.dev/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#)
+[![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
-Go 日志库，支持普通日志、格式化日志和结构化日志，可输出 Text 或 JSON。
-支持公共字段、字段分组，以及在记录日志时从 Context 获取动态字段。
+[English](./README.md) · [简体中文](./README.zh-CN.md) · [logmgr](./logmgr/README.zh-CN.md) · [性能测试](./benchmarks/README.md)
 
-## 特性
-
-- **日志方法清晰**：`Info` 记录普通日志，`Infof` 格式化日志内容，`InfoS` 为本条日志附加字段。
-- **动态获取字段**：记录日志时从 Context 读取 trace ID 等信息，无需每次调用都手动传入。时间戳和调用位置也可以按需添加。
-- **字段配置灵活**：支持键值对、带类型的字段、字段分组和可复用的公共字段，还可通过 Replacer 转换、脱敏或过滤字段。
-- **支持 slog**：提供 `log/slog` Handler，可以继续使用标准库的日志方法，配合本库配置格式和字段。
-- **Printer 接口**：向只需打印日志的代码提供普通和格式化日志方法，沿用 Logger 的字段与输出配置，不开放添加字段、修改配置或关闭资源的方法。
+高性能、零外部依赖的 Go 结构化日志库。
 
 ## 安装
 
 ```sh
-go get github.com/nexuer/log
+go get -u github.com/nexuer/log
 ```
 
-## 使用
+需要 Go 1.21 或更高版本，零外部依赖。
 
-### 记录日志
-
-```go
-logger := log.New(os.Stderr)
-
-logger.Info("服务已启动")
-logger.Infof("监听端口 %d", 8080)
-logger.InfoS("请求完成", "method", "GET", "status", 200)
-```
-
-默认输出 Text 格式。Debug、Info、Warn、Error、Fatal 均提供上述三种日志方法；Fatal 记录日志后退出进程。
-
-### 格式、级别与公共字段
+## 快速开始
 
 ```go
-logger := log.New(os.Stderr, log.Json()).
-    SetLevel(log.LevelInfo).
-    With("service", "api").
-    WithFields(log.DefaultFields...)
+package main
 
-logger.InfoS("请求完成", log.String("path", "/users"), log.Int("status", 200))
-```
+import (
+	"os"
 
-新建 Logger 默认不带时间戳和调用位置，可通过 `DefaultFields` 一并添加。
-`With` 通过键值对添加公共字段，`WithFields` 接收 `log.Field`，`WithGroup` 用于字段分组。
-`log.Err(err)` 添加错误信息，err 为 nil 时不输出该字段。
-
-### Printer
-
-Printer 将日志配置与打印分开：创建方统一配置字段和输出，调用方只记录日志内容，不能添加或覆盖预设字段、修改配置或关闭资源。
-
-```go
-logger := log.New(os.Stderr, log.Json()).With("service", "api")
-printer := log.NewPrinter(logger)
-printer.Info("服务已启动")
-printer.Infof("监听端口 %d", 8080)
-```
-
-上例的日志始终带有 `service=api`。Printer 支持 Debug、Info、Warn、Error 及格式化方法，也可作为 `io.Writer` 使用。
-
-### 全局日志
-
-```go
-log.SetDefault(logger)
-log.Info("服务已启动")
-log.InfoS("请求完成", "status", 200)
-```
-
-全局日志默认写入 stderr，并带有时间戳和调用位置。
-
-### 动态字段与 Context
-
-```go
-type traceKey struct{}
-
-logger := log.New(os.Stderr).WithFields(
-    log.Dynamic("trace_id", func(ctx context.Context) log.Value {
-        return log.AnyValue(ctx.Value(traceKey{}))
-    }),
+	"github.com/nexuer/log"
 )
-ctx := context.WithValue(context.Background(), traceKey{}, "abc123")
-_ = logger.Log(ctx, log.LevelInfo, "请求完成")
+
+func main() {
+	logger := log.New(
+		log.WithWriter(os.Stdout),
+		log.WithHandler(log.NewTextHandler(&log.HandlerOptions{LoggerName: "api"})),
+	).WithFields(log.DefaultFields()...) // ts + caller
+
+	logger.Info("server started")
+	logger.Infof("listening on %s", ":8080")
+	logger.Infow("request ok", "status", 200, "path", "/orders")
+}
 ```
 
-上例通过 `Log(ctx, ...)` 传入 Context，记录日志时才获取 trace ID。
-其他日志方法使用 `WithContext(ctx)` 设置的 Context。
-如果自行封装日志方法，可通过 `log.AddCallerDepth(ctx, 1)` 补偿包装层数，使调用位置指向业务代码。
+输出：
 
-### 接入 log/slog
+```text
+[api] INFO ts=2026-04-10T12:00:00+08:00 caller=main.go:16 msg="server started"
+[api] INFO ts=2026-04-10T12:00:00+08:00 caller=main.go:17 msg="listening on :8080"
+[api] INFO ts=2026-04-10T12:00:00+08:00 caller=main.go:18 msg="request ok" status=200 path=/orders
+```
+
+将 `NewTextHandler` 替换为 `NewJSONHandler` 即可输出 JSON：
+
+```json
+{"logger":"api","level":"INFO","ts":"2026-04-10T12:00:00+08:00","caller":"main.go:18","msg":"request ok","status":200,"path":"/orders"}
+```
+
+## 使用指南
+
+### 日志级别与打印方式
+
+每个级别（`Debug`、`Info`、`Warn`、`Error`、`Fatal`）均支持普通、格式化、结构化三种写法：
 
 ```go
-native := log.New(os.Stderr, log.Json()).WithFields(log.DefaultFields...)
-logger := slog.New(log.NewSlogHandler(native))
-logger.Info("请求完成", "status", 200)
+logger.Info("hello", "world")         // 普通拼接
+logger.Infof("user %s logged in", id) // 格式化
+logger.Infow("order paid", "id", 42)  // 结构化（键值对 / Field / slog.Attr）
 ```
 
-Handler 沿用创建时的 Logger 配置，后续修改 Logger 不会同步到 Handler。
-时间戳和调用位置仍通过本库的字段配置，字段处理可使用 `log.HandlerOptions.Replacer`。
+同时提供包级全局入口（`log.Info`、`log.Infow`、`log.WithContext`、`log.SetDefault`）。`*Logger` 实现了 `io.Writer`，可直接传给 `stdlog.New(logger, "", 0)` 或 `http.Server.ErrorLog`。
 
-直接使用 Logger 时，应先完成配置，再交给多个 goroutine 使用。
-需要统一管理多个组件的日志时，可使用 [logmgr](./logmgr/README.zh-CN.md)。
+### 上下文与动态字段
 
-## 基准测试
+通过 `WithContext(ctx)` 传入请求上下文，配合 `Lazy` 在日志输出时提取字段：
 
-在独立的 benchmarks 模块中运行：
+```go
+type ctxKey string
 
-```sh
-cd benchmarks
-go test -run '^$' -bench=. -benchmem -count=5
+reqID := log.Lazy("req_id", func(ctx context.Context) log.Value {
+	if ctx != nil {
+		if id, ok := ctx.Value(ctxKey("req_id")).(string); ok {
+			return log.StringValue(id)
+		}
+	}
+	return log.Value{} // 空值自动忽略
+})
+
+logger := log.New(
+	log.WithWriter(os.Stdout),
+	log.WithHandler(log.NewJSONHandler(nil)),
+).WithFields(log.Timestamp("ts", time.RFC3339), reqID)
+
+ctx := context.WithValue(context.Background(), ctxKey("req_id"), "req-42")
+logger.WithContext(ctx).Infow("handled", "ms", 12)
 ```
 
-与 slog、zap、zerolog、phuslu/log、logrus 对比：
+### 分组、Caller、堆栈与字段替换
 
-```sh
-go test -run '^$' -bench='^BenchmarkComparison(EncodeOnly|WritePath)$' -benchmem -count=5
+```go
+// 嵌套分组
+orderLog := logger.WithGroup("order").With("service", "checkout")
+orderLog.Infow("created", "id", 1024)
+
+// Caller 与堆栈
+logger.Infow("failed", log.Err(err), log.Caller("caller", 0), log.StackN("stack", 0, 8))
+
+// 字段改名或脱敏（含内置 NameKey / LevelKey / MessageKey）
+h := log.NewJSONHandler(&log.HandlerOptions{
+	LoggerName: "billing",
+	Replacer: func(_ context.Context, groups []string, f log.Field) log.Field {
+		if len(groups) == 0 && f.Key == log.NameKey {
+			f.Key = "service"
+		}
+		if f.Key == "password" {
+			return log.String(f.Key, "***")
+		}
+		return f
+	},
+})
 ```
 
-测试涵盖 Text / JSON 编码、不同字段的开销、日志被级别过滤时的开销，以及单 goroutine 和多 goroutine 下的表现。
-EncodeOnly 主要测量编码开销，WritePath 还包含调用 writer 和输出同步的开销，两者均不测量实际磁盘读写性能。
+### 日志文件轮转（`FileWriter`）
 
-测试环境、完整结果与更多命令见 [benchmarks](./benchmarks/README.md)。
+```go
+fw := &log.FileWriter{
+	Filename:         "logs/app.log",
+	MaxSize:          100 << 20,      // 超过 100 MiB 轮转
+	MaxBackups:       10,             // 最多保留 10 个旧备份
+	MaxAge:           7,              // 最多保留 7 天
+	RotationInterval: 24 * time.Hour, // 每 24 小时轮转
+	Compress:         true,           // gzip 压缩旧备份
+}
+defer fw.Close()
+
+logger := log.New(log.WithWriter(fw), log.WithHandler(log.NewJSONHandler(nil)))
+```
+
+### 适配 `log/slog`
+
+```go
+slogger := slog.New(log.NewSlogHandler(logger))
+slogger.Info("served", "status", 200, "ids", []int{1, 2, 3})
+```
+
+### 应用级管理（`logmgr`）
+
+需要多模块统一配置、运行时热更新、命令行参数覆盖（`--log-level`、`--log-set`），请查看 [`logmgr/README.zh-CN.md`](./logmgr/README.zh-CN.md)。
+
+## 性能对比
+
+根据[基准测试套件](./benchmarks/README.md)的实测结果，`nexuer/log` 在常规 JSON、Text 及 `log/slog` 路径下均保持零分配。
+
+记录一条被过滤掉（禁用级别）的日志：
+
+| 日志库 | 耗时 | 内存分配 |
+| :--- | ---: | ---: |
+| **nexuer/log** | **4.36 ns/op** | **0 allocs/op** |
+| phuslu/log | 2.97 ns/op | 0 allocs/op |
+| zerolog | 3.36 ns/op | 0 allocs/op |
+| 标准库 slog | 5.60 ns/op | 0 allocs/op |
+| logrus | 12.86 ns/op | 1 allocs/op |
+| zap (sugared) | 30.54 ns/op | 0 allocs/op |
+| zap | 36.35 ns/op | 0 allocs/op |
+
+使用已预置 10 个公共字段的 Logger 记录一条消息（JSON）：
+
+| 日志库 | 耗时 | 内存分配 |
+| :--- | ---: | ---: |
+| **nexuer/log** | **214.9 ns/op** | **0 allocs/op** |
+| phuslu/log | 98.73 ns/op | 0 allocs/op |
+| zerolog | 170.2 ns/op | 0 allocs/op |
+| zap | 308.6 ns/op | 0 allocs/op |
+| zap (sugared) | 332.4 ns/op | 0 allocs/op |
+| 标准库 slog | 498.6 ns/op | 0 allocs/op |
+| logrus | 7686 ns/op | 53 allocs/op |
+
+记录一条消息及 3 个字段（`request_id`、`status`、`ok`）并写入 `io.Writer`（JSON）：
+
+| 日志库 | 耗时 | 内存分配 |
+| :--- | ---: | ---: |
+| **nexuer/log** | **327.1 ns/op** | **0 allocs/op** |
+| phuslu/log | 107.0 ns/op | 0 allocs/op |
+| zerolog | 203.9 ns/op | 0 allocs/op |
+| zap | 484.8 ns/op | 1 allocs/op |
+| 标准库 slog | 613.2 ns/op | 0 allocs/op |
+| zap (sugared) | 624.2 ns/op | 1 allocs/op |
+| logrus | 2168 ns/op | 30 allocs/op |
+
+记录一条消息及 3 个字段（原生 Text / Console 格式）：
+
+| 日志库 | 耗时 | 内存分配 |
+| :--- | ---: | ---: |
+| **nexuer/log** | **559.4 ns/op** | **0 allocs/op** |
+| phuslu/log | 523.1 ns/op | 2 allocs/op |
+| zap | 542.2 ns/op | 2 allocs/op |
+| 标准库 slog | 957.3 ns/op | 0 allocs/op |
+| zerolog | 4853 ns/op | 61 allocs/op |
+| logrus | 10929 ns/op | 80 allocs/op |
+
+作为 `log/slog` 底层 Handler（`slog.New(log.NewSlogHandler(...))` vs 标准库 `log/slog`）：
+
+| 场景 | 标准库 `slog` | **nexuer/log** | 内存分配（标准库 vs nexuer） |
+| :--- | ---: | ---: | :--- |
+| JSON · 静态消息 | 410.4 ns/op | **398.7 ns/op** | 0 vs **0** |
+| JSON · 5 个字段 | 680.7 ns/op | **636.1 ns/op** | 0 vs **0** |
+| JSON · `[]int` 切片 | 758.7 ns/op | **560.8 ns/op** | 1 vs **0** |
+| Text · 静态消息 | 695.6 ns/op | **642.2 ns/op** | 0 vs **0** |
+| Text · 5 个字段 | 1253 ns/op | **931.5 ns/op** | 0 vs **0** |
+| Text · `[]int` 切片 | 1526 ns/op | **986.6 ns/op** | 11 vs **0** |
+
+## License
+
+基于 [MIT License](./LICENSE) 开源。

@@ -1,7 +1,7 @@
 package log
 
 import (
-	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -17,63 +17,94 @@ const (
 	LevelFatal Level = 12
 )
 
-func (l Level) Enable(level Level) bool {
+func (l Level) Enabled(level Level) bool {
 	return level >= l
 }
 
-func (l Level) String() string {
-	str := func(base string, val Level) string {
-		if val == 0 {
-			return base
-		}
-		return fmt.Sprintf("%s%+d", base, val)
+func (l Level) appendTo(dst []byte) []byte {
+	if s := l.exactName(); s != "" {
+		return append(dst, s...)
 	}
+	return l.appendOffsetTo(dst)
+}
 
+func (l Level) appendOffsetTo(dst []byte) []byte {
+	var base string
+	var offset Level
 	switch {
 	case l < LevelInfo:
-		return str("DEBUG", l-LevelDebug)
+		base, offset = "DEBUG", l-LevelDebug
 	case l < LevelWarn:
-		return str("INFO", l-LevelInfo)
+		base, offset = "INFO", l-LevelInfo
 	case l < LevelError:
-		return str("WARN", l-LevelWarn)
+		base, offset = "WARN", l-LevelWarn
 	case l < LevelFatal:
-		return str("ERROR", l-LevelError)
+		base, offset = "ERROR", l-LevelError
 	default:
-		return str("FATAL", l-LevelFatal)
+		base, offset = "FATAL", l-LevelFatal
 	}
+	dst = append(dst, base...)
+	if offset > 0 {
+		dst = append(dst, '+')
+	}
+	return strconv.AppendInt(dst, int64(offset), 10)
+}
+
+func (l Level) exactName() string {
+	switch l {
+	case LevelDebug:
+		return "DEBUG"
+	case LevelInfo:
+		return "INFO"
+	case LevelWarn:
+		return "WARN"
+	case LevelError:
+		return "ERROR"
+	case LevelFatal:
+		return "FATAL"
+	default:
+		return ""
+	}
+}
+
+func (l Level) String() string {
+	if s := l.exactName(); s != "" {
+		return s
+	}
+	// 非标准偏移级别：栈上预留 24 字节小数组，避免多次扩容，最后只做 1 次 string 分配
+	var buf [32]byte
+	return string(l.appendOffsetTo(buf[:0]))
 }
 
 // ParseLevel parses a level name with an optional signed offset. Invalid input
 // falls back to [LevelInfo].
 func ParseLevel(s string) Level {
-	name := s
+	s = strings.TrimSpace(s)
 	offset := 0
 	if i := strings.IndexAny(s, "+-"); i >= 0 {
-		name = s[:i]
 		var err error
 		offset, err = strconv.Atoi(s[i:])
 		if err != nil {
 			return LevelInfo
 		}
+		s = s[:i]
 	}
 	var l Level
-	switch strings.ToUpper(name) {
-	case "DEBUG":
+	switch {
+	case strings.EqualFold(s, "DEBUG"):
 		l = LevelDebug
-	case "INFO":
+	case strings.EqualFold(s, "INFO"):
 		l = LevelInfo
-	case "WARN":
+	case strings.EqualFold(s, "WARN"):
 		l = LevelWarn
-	case "ERROR":
+	case strings.EqualFold(s, "ERROR"):
 		l = LevelError
-	case "FATAL":
+	case strings.EqualFold(s, "FATAL"):
 		l = LevelFatal
 	default:
 		return LevelInfo
 	}
-	maxInt := int(^uint(0) >> 1)
-	minInt := -maxInt - 1
-	if offset > 0 && int(l) > maxInt-offset || offset < 0 && int(l) < minInt-offset {
+	if offset > 0 && l > math.MaxInt-Level(offset) || offset < 0 && l < math.MinInt-Level(offset) {
 		return LevelInfo
 	}
 	return l + Level(offset)

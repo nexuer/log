@@ -52,6 +52,10 @@ func (b *Buffer) String() string {
 	return string(*b)
 }
 
+func (b *Buffer) Bytes() []byte {
+	return *b
+}
+
 func (b *Buffer) Len() int {
 	return len(*b)
 }

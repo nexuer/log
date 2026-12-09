@@ -7,24 +7,25 @@ import (
 )
 
 func newNexuerLogger() *log.Logger {
-	return log.New(io.Discard, log.Json())
+	return log.New(log.WithWriter(io.Discard), log.WithHandler(log.NewJSONHandler(nil)))
 }
 
 func newNexuerTextLogger() *log.Logger {
-	return log.New(io.Discard, log.Text())
+	return log.New(log.WithWriter(io.Discard), log.WithHandler(log.NewTextHandler(nil)))
 }
 
 func newDisabledNexuerLogger() *log.Logger {
-	return log.New(io.Discard, log.Json()).SetLevel(log.LevelError)
+	return log.New(log.WithWriter(io.Discard), log.WithHandler(log.NewJSONHandler(nil)), log.WithLevel(log.LevelError))
 }
 
 func newDisabledNexuerTextLogger() *log.Logger {
-	return log.New(io.Discard, log.Text()).SetLevel(log.LevelError)
+	return log.New(log.WithWriter(io.Discard), log.WithHandler(log.NewTextHandler(nil)), log.WithLevel(log.LevelError))
 }
 
 func fakeNexuerLogKvs(hasValuer ...bool) []any {
 	if len(hasValuer) > 0 && hasValuer[0] {
-		return append([]any{log.DefaultFields[0], log.DefaultFields[1]}, []any{
+		defaults := log.DefaultFields()
+		return append([]any{defaults[0], defaults[1]}, []any{
 			"int", _tenInts[0],
 			"ints", _tenInts,
 			"string", _tenStrings[0],

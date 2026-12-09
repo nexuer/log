@@ -1,12 +1,15 @@
 package log
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -17,37 +20,86 @@ type jsonHandler struct {
 	handler *commonHandler
 }
 
-func Json(opts ...*HandlerOptions) Handler {
-	opt := new(HandlerOptions)
-	if len(opts) > 0 && opts[0] != nil {
-		opt = opts[0]
-	}
+// NewJSONHandler returns a [Handler] that writes JSON records.
+func NewJSONHandler(opts *HandlerOptions) Handler {
 	return &jsonHandler{
-		handler: newCommonHandler(true, *opt),
+		handler: newCommonHandler(opts, appendJSONMarshal),
 	}
 }
 
-func (j *jsonHandler) WithFields(ctx context.Context, fields ...Field) Handler {
+func (h *jsonHandler) common() *commonHandler {
+	return h.handler
+}
+
+func (h *jsonHandler) WithFields(fields ...Field) Handler {
 	return &jsonHandler{
-		handler: j.handler.withFields(ctx, fields),
+		handler: h.handler.withFields(fields),
 	}
 }
 
-func (j *jsonHandler) WithGroup(name string) Handler {
+func (h *jsonHandler) WithGroup(name string) Handler {
 	return &jsonHandler{
-		handler: j.handler.withGroup(name),
+		handler: h.handler.withGroup(name),
 	}
 }
 
-func (j *jsonHandler) Handle(ctx context.Context, w io.Writer, level Level, msg string, kvs ...any) error {
-	return j.handler.handle(ctx, w, level, msg, kvs...)
+func (h *jsonHandler) Handle(ctx context.Context, w io.Writer, r Record) error {
+	return h.handler.handle(ctx, w, r)
 }
 
-// Adapted from time.Time.MarshalJSON to avoid allocation.
+func appendJSONValue(s *handleState, v Value, k Kind) error {
+	switch k {
+	case KindString:
+		s.appendString(v.str())
+	case KindInt64:
+		*s.buf = strconv.AppendInt(*s.buf, int64(v.num), 10)
+	case KindUint64:
+		*s.buf = strconv.AppendUint(*s.buf, v.num, 10)
+	case KindFloat64:
+		f := v.float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return s.h.appendJSONMarshal(s.buf, f)
+		}
+		*s.buf = strconv.AppendFloat(*s.buf, f, 'g', -1, 64)
+	case KindBool:
+		*s.buf = strconv.AppendBool(*s.buf, v.bool())
+	case KindDuration:
+		*s.buf = strconv.AppendInt(*s.buf, int64(v.duration()), 10)
+	case KindTime:
+		s.appendTime(v)
+	case KindCaller:
+		s.appendCaller(v)
+	case KindStack:
+		s.appendStack(v)
+	case KindError:
+		err := v.error()
+		if err == nil {
+			_, _ = s.buf.WriteString("null")
+			return nil
+		}
+		if _, jm := err.(json.Marshaler); !jm {
+			s.appendString(err.Error())
+			return nil
+		}
+		return s.h.appendJSONMarshal(s.buf, err)
+	case KindAny:
+		a := v.Any()
+		if a == nil {
+			_, _ = s.buf.WriteString("null")
+			return nil
+		}
+		if appendJSONSlice(s, a) {
+			return nil
+		}
+		return s.h.appendJSONMarshal(s.buf, a)
+	default:
+		panic(fmt.Sprintf("bad kind: %s", k))
+	}
+	return nil
+}
+
 func appendJSONTime(s *handleState, t time.Time) {
 	if y := t.Year(); y < 0 || y >= 10000 {
-		// RFC 3339 is clear that years are 4 digits exactly.
-		// See golang.org/issue/4556#c15 for more discussion.
 		s.appendError(errors.New("time.Time year outside of range [0,9999]"))
 		return
 	}
@@ -55,72 +107,9 @@ func appendJSONTime(s *handleState, t time.Time) {
 		s.appendError(errors.New("time.Time zone offset outside of range [-24h,24h)"))
 		return
 	}
-	s.buf.WriteByte('"')
+	_ = s.buf.WriteByte('"')
 	*s.buf = t.AppendFormat(*s.buf, time.RFC3339Nano)
-	s.buf.WriteByte('"')
-}
-
-func appendJSONValue(s *handleState, v Value) error {
-	switch v.Kind() {
-	case KindString:
-		if t, layout, ok := v.timestamp(); ok {
-			s.appendTimestamp(t, layout)
-		} else {
-			s.appendString(v.str())
-		}
-	case KindSource:
-		if source, ok := v.callerSource(); ok {
-			appendJSONSource(s, &source)
-		} else if v.any != nil {
-			appendJSONSource(s, v.source())
-		} else {
-			_, _ = s.buf.WriteString("{}")
-		}
-	case KindInt64:
-		*s.buf = strconv.AppendInt(*s.buf, v.Int64(), 10)
-	case KindUint64:
-		*s.buf = strconv.AppendUint(*s.buf, v.Uint64(), 10)
-	case KindFloat64:
-		// json.Marshal is funny about floats; it doesn't
-		// always match strconv.AppendFloat. So just call it.
-		// That's expensive, but floats are rare.
-		if err := appendJSONMarshal(s.buf, v.Float64()); err != nil {
-			return err
-		}
-	case KindBool:
-		*s.buf = strconv.AppendBool(*s.buf, v.Bool())
-	case KindDuration:
-		// Do what json.Marshal does.
-		*s.buf = strconv.AppendInt(*s.buf, int64(v.Duration()), 10)
-	case KindTime:
-		s.appendTime(v.Time())
-	case KindAny:
-		a := v.any
-		_, jm := a.(json.Marshaler)
-		if err, ok := a.(error); ok && !jm {
-			s.appendString(err.Error())
-		} else if appendJSONSlice(s, a) {
-			return nil
-		} else {
-			return appendJSONMarshal(s.buf, a)
-		}
-	default:
-		panic(fmt.Sprintf("bad kind: %s", v.Kind()))
-	}
-	return nil
-}
-
-func appendJSONSource(s *handleState, source *Source) {
-	_ = s.buf.WriteByte('{')
-	s.sep = ""
-	s.appendKey("function")
-	s.appendString(source.Function)
-	s.sep = s.h.attrSep()
-	s.appendKey("file")
-	s.appendString(source.File)
-	s.appendKey("line")
-	*s.buf = strconv.AppendInt(*s.buf, int64(source.Line), 10)
-	_ = s.buf.WriteByte('}')
+	_ = s.buf.WriteByte('"')
 }
 
 func appendJSONSlice(s *handleState, value any) bool {
@@ -130,66 +119,89 @@ func appendJSONSlice(s *handleState, value any) bool {
 			_, _ = s.buf.WriteString("null")
 			return true
 		}
-		s.appendByte('[')
-		for i, value := range values {
+		_ = s.buf.WriteByte('[')
+		for i, val := range values {
 			if i > 0 {
-				s.appendByte(',')
+				_ = s.buf.WriteByte(',')
 			}
-			*s.buf = strconv.AppendInt(*s.buf, int64(value), 10)
+			*s.buf = strconv.AppendInt(*s.buf, int64(val), 10)
 		}
-		s.appendByte(']')
+		_ = s.buf.WriteByte(']')
 		return true
 	case []string:
 		if values == nil {
 			_, _ = s.buf.WriteString("null")
 			return true
 		}
-		s.appendByte('[')
-		for i, value := range values {
+		_ = s.buf.WriteByte('[')
+		for i, val := range values {
 			if i > 0 {
-				s.appendByte(',')
+				_ = s.buf.WriteByte(',')
 			}
-			s.appendString(value)
+			s.appendString(val)
 		}
-		s.appendByte(']')
+		_ = s.buf.WriteByte(']')
 		return true
 	case []time.Time:
 		if values == nil {
 			_, _ = s.buf.WriteString("null")
 			return true
 		}
-		for _, value := range values {
-			if year := value.Year(); year < 0 || year >= 10000 {
+		for _, val := range values {
+			if year := val.Year(); year < 0 || year >= 10000 {
 				return false
 			}
-			_, offset := value.Zone()
+			_, offset := val.Zone()
 			if offset <= -24*60*60 || offset >= 24*60*60 {
 				return false
 			}
 		}
-		s.appendByte('[')
-		for i, value := range values {
+		_ = s.buf.WriteByte('[')
+		for i, val := range values {
 			if i > 0 {
-				s.appendByte(',')
+				_ = s.buf.WriteByte(',')
 			}
-			appendJSONTime(s, value)
+			appendJSONTime(s, val)
 		}
-		s.appendByte(']')
+		_ = s.buf.WriteByte(']')
 		return true
 	default:
 		return false
 	}
 }
 
+type jsonEncoder struct {
+	buf  *bytes.Buffer
+	json *json.Encoder
+}
+
+var jsonEncoderPool = sync.Pool{
+	New: func() any {
+		enc := &jsonEncoder{
+			buf: new(bytes.Buffer),
+		}
+		enc.json = json.NewEncoder(enc.buf)
+		enc.json.SetEscapeHTML(false)
+		return enc
+	},
+}
+
 func appendJSONMarshal(buf *buffer.Buffer, v any) error {
-	start := buf.Len()
-	enc := json.NewEncoder(buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		buf.SetLen(start)
+	j := jsonEncoderPool.Get().(*jsonEncoder)
+	defer func() {
+		const maxBufferSize = 16 << 10
+		if j.buf.Cap() > maxBufferSize {
+			return
+		}
+		j.buf.Reset()
+		jsonEncoderPool.Put(j)
+	}()
+
+	if err := j.json.Encode(v); err != nil {
 		return err
 	}
-	buf.SetLen(buf.Len() - 1) // remove Encoder.Encode's final newline
+	bs := j.buf.Bytes()
+	_, _ = buf.Write(bs[:len(bs)-1]) // remove Encoder.Encode's final newline
 	return nil
 }
 
@@ -244,11 +256,6 @@ func appendEscapedJSONString(buf []byte, s string) []byte {
 		}
 		// U+2028 is LINE SEPARATOR.
 		// U+2029 is PARAGRAPH SEPARATOR.
-		// They are both technically valid characters in JSON strings,
-		// but don't work in JSONP, which has to be evaluated as JavaScript,
-		// and can lead to security holes there. It is valid JSON to
-		// escape them, so we do so unconditionally.
-		// See http://timelessrepo.com/json-isnt-a-javascript-subset for discussion.
 		if c == '\u2028' || c == '\u2029' {
 			if start < i {
 				str(s[start:i])
@@ -270,13 +277,6 @@ func appendEscapedJSONString(buf []byte, s string) []byte {
 const hex = "0123456789abcdef"
 
 // Copied from encoding/json/tables.go.
-//
-// safeSet holds the value true if the ASCII character with the given array
-// position can be represented inside a JSON string without any further
-// escaping.
-//
-// All values are true except for the ASCII control characters (0-31), the
-// double quote ("), and the backslash character ("\").
 var safeSet = [utf8.RuneSelf]bool{
 	' ':      true,
 	'!':      true,

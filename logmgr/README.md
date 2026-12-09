@@ -1,122 +1,109 @@
 # logmgr
 
-[简体中文](./README.zh-CN.md) · [API reference](https://pkg.go.dev/github.com/nexuer/log/logmgr) · [log](../README.md)
+[English](./README.md) · [简体中文](./README.zh-CN.md) · [Core `log`](../README.md)
 
-Global logging management for log, with shared configuration and outputs for multiple components.
+Application-level logger management for [`github.com/nexuer/log`](../README.md): scoped configuration, CLI flags, runtime hot-reloading, and file lifecycle management.
 
-Use scopes when modules need independent configuration or logs need coordinated
-runtime updates, without managing configuration and output resources in every module.
+---
 
-## Features
-
-- **Scope groups and inheritance**: loggers share configuration within a scope; new scopes inherit Init options before applying their own overrides.
-- **Global access**: initialize once and retrieve scopes and loggers by name, reducing configuration passed between modules.
-- **Runtime configuration**: Apply updates the entire scope, including cached Printers, without requiring callers to retrieve them again.
-- **CLI overrides**: configure all scopes or target a specific scope.
-- **Files and resources**: rotating files, removal by logger or scope, and central shutdown cleanup.
-
-## Usage
+## Quick Start
 
 ```go
 package main
 
 import (
-    "flag"
+	"context"
+	"flag"
 
-    "github.com/nexuer/log"
-    "github.com/nexuer/log/logmgr"
+	"github.com/nexuer/log"
+	"github.com/nexuer/log/logmgr"
 )
 
 func main() {
-    logmgr.AddFlags(flag.CommandLine)
-    flag.Parse()
+	logmgr.AddFlags(flag.CommandLine)
+	flag.Parse()
 
-    logmgr.Init("server", logmgr.WithFields(log.DefaultFields...))
-    defer logmgr.Close()
+	logmgr.Init("app",
+		logmgr.WithLevel(log.LevelInfo),
+		logmgr.WithFormat(logmgr.TextFormat),
+		logmgr.WithFields(log.DefaultFields()...),
+	)
+	defer logmgr.Close()
 
-    http := logmgr.Logger("http")
-    http.Info("server started")
+	// Register a domain scope (inherits Init options)
+	db := logmgr.Register("db", logmgr.WithLevel(log.LevelWarn))
 
-    db := logmgr.Register("db",
-        logmgr.WithOutput(logmgr.FileOutput),
-        logmgr.WithFileDir("log/db"),
-    )
-    mysql := db.Logger("mysql")
-    mysql.Warn("slow query")
+	// Get loggers by name
+	orderLog := logmgr.Logger("order") // name: "app.order"
+	dbLog := db.Logger("mysql")        // name: "db.mysql"
 
-    db.Apply(logmgr.WithLevel(log.LevelError))
+	orderLog.Info("service ready")
+	orderLog.WithContext(context.Background()).Infof("order %d created", 42)
+	dbLog.Warn("slow query")
+
+	// Update scope config at runtime (all existing loggers update immediately)
+	logmgr.Get().Apply(logmgr.WithLevel(log.LevelDebug))
 }
 ```
 
-### Scopes and Printers
-
-A scope is a configuration group for levels, formats, outputs, common fields, and
-rotation settings. Keep components with the same configuration in one scope;
-register another scope when separate configuration is needed.
-New scopes inherit Init options before applying their own options.
-
-Logger names identify components within a group:
+## Configuration
 
 ```go
-logmgr.Logger()                  // server
-logmgr.Logger("http")            // server.http
-logmgr.Get("db").Logger("mysql") // db.mysql
+logmgr.Init("app",
+	logmgr.WithLevel(log.LevelInfo),
+	logmgr.WithFormat(logmgr.JSONFormat),          // TextFormat | JSONFormat
+	logmgr.WithOutput(logmgr.FileOutput),          // StderrOutput | StdoutOutput | FileOutput
+	logmgr.WithFileDir("logs"),                    // writes to <dir>/<name>.log
+	logmgr.WithFileSize(100),                      // MB (default 512)
+	logmgr.WithFileBackups(10),                    // max rotated files
+	logmgr.WithFileAge(7),                         // max retention days
+	logmgr.WithFileRotation(24*time.Hour), // time-based rotation
+	logmgr.WithFileCompress(true),                 // gzip rotated files
+	logmgr.WithFileMode(0o644),                    // file permission mode
+	logmgr.WithFields(log.Timestamp("ts")),        // or AppendFields / WithKeyValues / AppendKeyValues
+	logmgr.WithReplacer(replacer),
+)
 ```
 
-`Logger` returns a `log.Printer` for message output, without methods to add or
-override configured fields, change configuration, or close resources.
+- Use `WithWriter(w)` to write to a custom `io.Writer` (e.g., in tests).
+- Use `logmgr.Get(name...)` / `logmgr.Lookup(name)` / `logmgr.Scopes()` to inspect or update registered scopes.
+- Use `logmgr.Remove(scope, loggers...)` to remove loggers or scopes and close their file outputs; call `logmgr.Close()` on shutdown.
 
-Files use `<file-dir>/<full logger name>.log`. The mysql logger above writes to
-`log/db/db.mysql.log`. The default scope also configures `log.Default()`.
+## CLI Flags
 
-### Common APIs
-
-| API | Purpose |
-|---|---|
-| `Init(name, opts...)` | Initialize once and create the default scope |
-| `Initialized()` | Whether initialization succeeded; stays true after Close |
-| `Logger(name...)` | Get or create a Printer in the default scope |
-| `Register(name, opts...)` | Register a scope with a nonempty, unique name |
-| `Get(name...)` | Get a scope, default if omitted; panic if missing |
-| `Lookup(name)` / `Scopes()` | Look up a scope / list scopes sorted by name |
-| `scope.Logger(name...)` | Get or create a Printer; omit the name for the scope's default logger |
-| `scope.Apply(opts...)` | Update configuration, including previously obtained Printers |
-
-Use `WithFields` / `AppendFields` for common fields and
-`WithKeyValues` / `AppendKeyValues` for key-value pairs. See the API reference for all options.
-
-### Command-line configuration
-
-Call AddFlags and parse arguments before Init. Supported flags:
-
-| Flag | Default |
-|---|---|
-| `--log-level` | `info` |
-| `--log-format` | `text` |
-| `--log-output` | `stderr` |
-| `--log-file-dir` | `log` |
-| `--log-file-size` | `512` MB; 0 uses the default |
-| `--log-file-backups` | `0` (unlimited) |
-| `--log-file-compress` | `false` |
+Register flags with `logmgr.AddFlags(fs)` and parse before `Init`:
 
 ```sh
-app --log-format=json --log-set=db.level=warn
-app --log-set=output=file --log-set=db.file-dir=log/db
+./app \
+  --log-level=info \
+  --log-format=json \
+  --log-output=file \
+  --log-file-dir=/var/log/app \
+  --log-file-size=100 \
+  --log-file-backups=10 \
+  --log-file-age=7 \
+  --log-file-rotation=24h \
+  --log-file-compress \
+  --log-set=db.level=debug \
+  --log-set=db.format=text
 ```
 
-Only explicitly supplied flags override code configuration. Scope-specific
-configuration takes precedence over global configuration; flags also take precedence over Apply.
+**Precedence**: `Defaults < Init < Register < Global Flags < --log-set (global) < --log-set (scope)`
 
-### Releasing resources
+## Performance
 
-```go
-logmgr.Remove("db", "mysql") // Remove a logger and close its output.
-logmgr.Remove("db", "")      // Remove db's default logger.
-logmgr.Remove("db")          // Remove a scope and close its outputs.
+```sh
+go test -bench=. -benchmem -run='^$' ./logmgr
 ```
 
-Missing targets are ignored. The default scope and its default logger are protected.
-Stop using removed objects.
+Log a message with a timestamp and a context-extracted `req_id` field:
 
-Stop logging before calling Close on shutdown. It closes all outputs and clears
-registrations. Repeated calls succeed; further registration and reinitialization are forbidden.
+| Scenario | Time | Objects Allocated |
+| :--- | ---: | ---: |
+| Look up a cached logger (`Scope.Logger`) | 15.56 ns/op | **0 allocs/op** |
+| Text · `p.Info(...)` | 414.4 ns/op | **0 allocs/op** |
+| Text · `p.WithContext(ctx).Info(...)` | 435.1 ns/op | **0 allocs/op** |
+| Text · concurrent `bound.Info(...)` | 110.9 ns/op | **0 allocs/op** |
+| JSON · `p.Info(...)` | 386.1 ns/op | **0 allocs/op** |
+| JSON · `bound.Info(...)` | 398.1 ns/op | **0 allocs/op** |
+| JSON · concurrent `bound.Info(...)` | 70.65 ns/op | **0 allocs/op** |

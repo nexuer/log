@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nexuer/log"
-	"gopkg.in/natefinch/lumberjack.v2"
 )
+
+const bytesPerMB = 1024 * 1024
 
 // Format controls the handler output encoding.
 type Format int
@@ -19,7 +21,7 @@ func (f Format) String() string {
 	switch f {
 	case TextFormat:
 		return "text"
-	case JsonFormat:
+	case JSONFormat:
 		return "json"
 	}
 	return ""
@@ -28,8 +30,8 @@ func (f Format) String() string {
 const (
 	// TextFormat writes human-readable text records.
 	TextFormat Format = iota
-	// JsonFormat writes JSON records.
-	JsonFormat
+	// JSONFormat writes JSON records.
+	JSONFormat
 )
 
 // Output controls where log records are written.
@@ -57,50 +59,74 @@ const (
 )
 
 type config struct {
-	// flags
 	Format *Format
 	Level  *log.Level
 	Output *Output
+	Writer io.Writer
 	File   fileConfig
 
 	Replacer log.Replacer
 	Fields   []log.Field
 }
 
+type fileConfig struct {
+	Dir              *string
+	Size             *int64 // in MB
+	Backups          *int
+	Age              *int // in days
+	RotationInterval *time.Duration
+	Compress         *bool
+	Mode             *os.FileMode
+}
+
 func (c *config) handler(name string) log.Handler {
-	opts := &log.HandlerOptions{Name: name, Replacer: c.Replacer}
-	if *c.Format == JsonFormat {
-		return log.Json(opts)
+	opts := &log.HandlerOptions{LoggerName: name, Replacer: c.Replacer}
+	if *c.Format == JSONFormat {
+		return log.NewJSONHandler(opts)
 	}
-	return log.Text(opts)
+	return log.NewTextHandler(opts)
 }
 
 func (c *config) writer(name string, current io.Writer) (io.Writer, string) {
+	if c.Writer != nil {
+		return c.Writer, ""
+	}
 	switch *c.Output {
 	case FileOutput:
 		path := filepath.Join(*c.File.Dir, name+".log")
+		maxSize := *c.File.Size * bytesPerMB
+		maxBackups := *c.File.Backups
+		maxAge := *c.File.Age
+		rotInterval := *c.File.RotationInterval
+		compress := *c.File.Compress
+		mode := *c.File.Mode
+
 		newPath := path
-		if f, ok := current.(*lumberjack.Logger); ok && f.Filename == path {
-			if f.MaxSize == int(*c.File.Size) &&
-				f.MaxBackups == int(*c.File.Backups) &&
-				f.Compress == *c.File.Compress {
+		if f, ok := current.(*log.FileWriter); ok && f.Filename == path {
+			if f.MaxSize == maxSize &&
+				f.MaxBackups == maxBackups &&
+				f.MaxAge == maxAge &&
+				f.RotationInterval == rotInterval &&
+				f.Compress == compress &&
+				f.FileMode == mode {
 				return f, ""
 			}
 			newPath = ""
 		}
-		return log.FileWriter(path, *c.File.Size, *c.File.Backups, *c.File.Compress), newPath
+		return &log.FileWriter{
+			Filename:         path,
+			MaxSize:          maxSize,
+			MaxBackups:       maxBackups,
+			MaxAge:           maxAge,
+			RotationInterval: rotInterval,
+			Compress:         compress,
+			FileMode:         mode,
+		}, newPath
 	case StdoutOutput:
 		return os.Stdout, ""
 	default:
 		return os.Stderr, ""
 	}
-}
-
-type fileConfig struct {
-	Dir      *string
-	Size     *int64
-	Backups  *int64
-	Compress *bool
 }
 
 // Option changes manager or scope configuration.
@@ -131,7 +157,6 @@ func WithFields(v ...log.Field) Option {
 }
 
 // AppendFields appends fields that are included in every record.
-// The caller must not modify the field slice while the option may be reused.
 func AppendFields(v ...log.Field) Option {
 	return Option{apply: func(c *config) {
 		c.Fields = append(c.Fields, v...)
@@ -148,10 +173,19 @@ func AppendKeyValues(v ...any) Option {
 	return AppendFields(log.Fields(v...)...)
 }
 
-// WithOutput sets the output target.
+// WithOutput sets the output target and clears any custom writer set via [WithWriter].
 func WithOutput(v Output) Option {
 	return Option{apply: func(c *config) {
+		c.Writer = nil
 		c.Output = &v
+	}}
+}
+
+// WithWriter sets a custom output writer directly.
+// A nil writer clears the custom writer and falls back to [WithOutput].
+func WithWriter(w io.Writer) Option {
+	return Option{apply: func(c *config) {
+		c.Writer = w
 	}}
 }
 
@@ -170,16 +204,37 @@ func WithFileSize(v int64) Option {
 }
 
 // WithFileBackups sets the number of retained rotated files.
-func WithFileBackups(v int64) Option {
+func WithFileBackups(v int) Option {
 	return Option{apply: func(c *config) {
 		c.File.Backups = &v
 	}}
 }
 
-// WithFileCompress sets whether rotated files are compressed.
+// WithFileAge sets the maximum number of days to retain rotated files.
+func WithFileAge(days int) Option {
+	return Option{apply: func(c *config) {
+		c.File.Age = &days
+	}}
+}
+
+// WithFileRotation sets the time-based rotation interval.
+func WithFileRotation(v time.Duration) Option {
+	return Option{apply: func(c *config) {
+		c.File.RotationInterval = &v
+	}}
+}
+
+// WithFileCompress sets whether rotated files are compressed with gzip.
 func WithFileCompress(v bool) Option {
 	return Option{apply: func(c *config) {
 		c.File.Compress = &v
+	}}
+}
+
+// WithFileMode sets the permission mode for newly created log files.
+func WithFileMode(v os.FileMode) Option {
+	return Option{apply: func(c *config) {
+		c.File.Mode = &v
 	}}
 }
 
@@ -192,15 +247,18 @@ func WithReplacer(v log.Replacer) Option {
 
 func applyConfig(next *config, opts []Option, flagsConfigs ...*config) *config {
 	if next == nil {
-		next = &config{ // default config
+		next = &config{
 			Level:  &defaultLevel,
 			Format: &defaultFormat,
 			Output: &defaultOutput,
 			File: fileConfig{
-				Dir:      &defaultFileDir,
-				Size:     &defaultFileSize,
-				Backups:  &defaultFileBackups,
-				Compress: &defaultFileCompress,
+				Dir:              &defaultFileDir,
+				Size:             &defaultFileSize,
+				Backups:          &defaultFileBackups,
+				Age:              &defaultFileAge,
+				RotationInterval: &defaultFileRotationInterval,
+				Compress:         &defaultFileCompress,
+				Mode:             &defaultFileMode,
 			},
 		}
 	}
@@ -214,7 +272,7 @@ func applyConfig(next *config, opts []Option, flagsConfigs ...*config) *config {
 	for _, flagsConfig := range flagsConfigs {
 		mergeConfig(next, flagsConfig)
 	}
-	if *next.File.Size == 0 {
+	if *next.File.Size <= 0 {
 		next.File.Size = &defaultFileSize
 	}
 	return next
@@ -231,6 +289,7 @@ func mergeConfig(next *config, flagsConfig *config) {
 		next.Level = flagsConfig.Level
 	}
 	if flagsConfig.Output != nil {
+		next.Writer = nil
 		next.Output = flagsConfig.Output
 	}
 	if flagsConfig.File.Dir != nil {
@@ -242,8 +301,17 @@ func mergeConfig(next *config, flagsConfig *config) {
 	if flagsConfig.File.Backups != nil {
 		next.File.Backups = flagsConfig.File.Backups
 	}
+	if flagsConfig.File.Age != nil {
+		next.File.Age = flagsConfig.File.Age
+	}
+	if flagsConfig.File.RotationInterval != nil {
+		next.File.RotationInterval = flagsConfig.File.RotationInterval
+	}
 	if flagsConfig.File.Compress != nil {
 		next.File.Compress = flagsConfig.File.Compress
+	}
+	if flagsConfig.File.Mode != nil {
+		next.File.Mode = flagsConfig.File.Mode
 	}
 	if flagsConfig.Replacer != nil {
 		next.Replacer = flagsConfig.Replacer
@@ -254,22 +322,25 @@ func mergeConfig(next *config, flagsConfig *config) {
 }
 
 var (
-	defaultLevel        = log.LevelInfo
-	defaultFormat       = TextFormat
-	defaultOutput       = StderrOutput
-	defaultFileDir      = "log"
-	defaultFileSize     = int64(512)
-	defaultFileBackups  = int64(0)
-	defaultFileCompress = false
+	defaultLevel                = log.LevelInfo
+	defaultFormat               = TextFormat
+	defaultOutput               = StderrOutput
+	defaultFileDir              = "log"
+	defaultFileSize             = int64(512) // MB
+	defaultFileBackups          = 0
+	defaultFileAge              = 0
+	defaultFileRotationInterval = time.Duration(0)
+	defaultFileCompress         = false
+	defaultFileMode             = os.FileMode(0)
 )
 
 // ParseFormat parses a log output format.
 func ParseFormat(s string) (Format, error) {
-	switch strings.ToLower(s) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "text":
 		return TextFormat, nil
 	case "json":
-		return JsonFormat, nil
+		return JSONFormat, nil
 	default:
 		return TextFormat, fmt.Errorf("unknown log format %q", s)
 	}
@@ -277,7 +348,7 @@ func ParseFormat(s string) (Format, error) {
 
 // ParseOutput parses a log output target.
 func ParseOutput(s string) (Output, error) {
-	switch strings.ToLower(s) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "stderr":
 		return StderrOutput, nil
 	case "stdout":
@@ -289,10 +360,34 @@ func ParseOutput(s string) (Output, error) {
 	}
 }
 
+func parseLevelStrict(s string) (log.Level, error) {
+	trimmed := strings.TrimSpace(s)
+	base := trimmed
+	if i := strings.IndexAny(trimmed, "+-"); i >= 0 {
+		if _, err := strconv.Atoi(trimmed[i:]); err != nil {
+			return log.LevelInfo, fmt.Errorf("unknown log level %q", s)
+		}
+		base = trimmed[:i]
+	}
+	switch {
+	case strings.EqualFold(base, "debug"),
+		strings.EqualFold(base, "info"),
+		strings.EqualFold(base, "warn"),
+		strings.EqualFold(base, "error"),
+		strings.EqualFold(base, "fatal"):
+		return log.ParseLevel(trimmed), nil
+	default:
+		return log.LevelInfo, fmt.Errorf("unknown log level %q", s)
+	}
+}
+
 func parseConfigField(cfg *config, key, value string) error {
 	switch key {
 	case "level":
-		v := log.ParseLevel(value)
+		v, err := parseLevelStrict(value)
+		if err != nil {
+			return err
+		}
 		cfg.Level = &v
 	case "format":
 		v, err := ParseFormat(value)
@@ -310,16 +405,28 @@ func parseConfigField(cfg *config, key, value string) error {
 		cfg.File.Dir = &value
 	case "file-size":
 		v, err := strconv.ParseInt(value, 10, 64)
-		if err != nil {
-			return fmt.Errorf("invalid log file size %q: %w", value, err)
+		if err != nil || v < 0 {
+			return fmt.Errorf("invalid log file size %q", value)
 		}
 		cfg.File.Size = &v
 	case "file-backups":
-		v, err := strconv.ParseInt(value, 10, 64)
-		if err != nil {
-			return fmt.Errorf("invalid log file backups %q: %w", value, err)
+		v, err := strconv.Atoi(value)
+		if err != nil || v < 0 {
+			return fmt.Errorf("invalid log file backups %q", value)
 		}
 		cfg.File.Backups = &v
+	case "file-age":
+		v, err := strconv.Atoi(value)
+		if err != nil || v < 0 {
+			return fmt.Errorf("invalid log file age %q", value)
+		}
+		cfg.File.Age = &v
+	case "file-rotation":
+		v, err := time.ParseDuration(value)
+		if err != nil || v < 0 {
+			return fmt.Errorf("invalid log file rotation %q", value)
+		}
+		cfg.File.RotationInterval = &v
 	case "file-compress":
 		v, err := strconv.ParseBool(value)
 		if err != nil {

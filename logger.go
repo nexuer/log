@@ -5,277 +5,349 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
 )
 
 var exitFunc = os.Exit
 
-type Handler interface {
-	WithFields(ctx context.Context, fields ...Field) Handler
-	WithGroup(name string) Handler
-
-	// Handle handles the Log with Context, Writer, Level , Message and the arguments.
-	Handle(ctx context.Context, w io.Writer, level Level, msg string, kvs ...any) error
+var pcPool = sync.Pool{
+	New: func() any {
+		s := make([]uintptr, 64)
+		return &s
+	},
 }
 
-// Keys for "built-in" attributes.
-const (
-	// LevelKey is the key used by the built-in handlers for the level
-	// of the log call.
-	LevelKey = "level"
-	// MessageKey is the key used by the built-in handlers for the
-	// message of the log call. The associated value is a string.
-	MessageKey = "msg"
-	// NameKey is the key used by the built-in handlers for the logger name.
-	NameKey = "logger"
-	// ErrKey is the key used by the built-in handlers for the error message.
-	ErrKey = "err"
-)
+type Option func(l *Logger)
 
+func WithLevel(level Level) Option {
+	return func(l *Logger) {
+		l.SetLevel(level)
+	}
+}
+
+func WithWriter(writer io.Writer) Option {
+	return func(l *Logger) {
+		if writer == nil {
+			writer = io.Discard
+		}
+		l.w = writer
+	}
+}
+
+func WithHandler(handler Handler) Option {
+	return func(l *Logger) {
+		l.setHandler(handler)
+	}
+}
+
+// WithCallerSkip increases the number of stack frames skipped when resolving
+// [Caller] and [Stack] fields.
+func WithCallerSkip(skip int) Option {
+	return func(l *Logger) {
+		l.callerSkip += skip
+	}
+}
+
+// Logger is a concrete, high-performance structured logger.
+// It avoids interface dispatch on the hot path and delegates formatting and
+// output to its underlying [Handler].
 type Logger struct {
-	ctx     context.Context
-	level   Level
-	handler Handler
-	w       io.Writer
+	w          io.Writer
+	level      atomic.Int32
+	handler    Handler
+	builtin    *commonHandler
+	callerSkip int
 }
 
-// New creates a Logger that writes to w. The caller manages the lifetime of w.
-func New(w io.Writer, h ...Handler) *Logger {
-	if w == nil {
-		w = io.Discard
-	}
+func New(opts ...Option) *Logger {
 	l := &Logger{
-		w: w,
+		w: os.Stderr,
 	}
-	if len(h) > 0 && h[0] != nil {
-		l.handler = h[0]
-	} else {
-		l.handler = Text()
+	l.level.Store(int32(LevelInfo))
+	l.setHandler(NewTextHandler(nil))
+	for _, opt := range opts {
+		opt(l)
 	}
 	return l
 }
 
-func (l *Logger) clone() *Logger {
-	return &Logger{
-		ctx:     l.ctx,
-		w:       l.w,
-		level:   l.level,
-		handler: l.handler,
+func (l *Logger) setHandler(h Handler) {
+	l.handler = h
+	if bh, ok := h.(builtinHandler); ok {
+		l.builtin = bh.common()
+	} else {
+		l.builtin = nil
 	}
+}
+
+func (l *Logger) Level() Level {
+	return Level(l.level.Load())
+}
+
+func (l *Logger) SetLevel(level Level) {
+	l.level.Store(int32(level))
 }
 
 func (l *Logger) Writer() io.Writer {
 	return l.w
 }
 
-func (l *Logger) Context() context.Context {
-	return l.ctx
-}
-
-// SetLevel set the current minimum severity level for
-// logging output. Note: This is not concurrency-safe.
-func (l *Logger) SetLevel(level Level) *Logger {
-	if level == l.level {
-		return l
+func (l *Logger) clone() *Logger {
+	cp := &Logger{
+		w:          l.w,
+		handler:    l.handler,
+		builtin:    l.builtin,
+		callerSkip: l.callerSkip,
 	}
-	l.level = level
-	return l
-}
-
-// SetWriter sets the current io.Writer. The caller manages its lifetime.
-// Note: This is not concurrency-safe.
-func (l *Logger) SetWriter(w io.Writer) *Logger {
-	l.w = w
-	return l
-}
-
-func (l *Logger) Write(p []byte) (n int, err error) {
-	err = l.log(LevelInfo, string(p), nil)
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-// SetHandler set the current Handler
-// Note: This is not concurrency-safe.
-func (l *Logger) SetHandler(h Handler) *Logger {
-	if l.handler == h {
-		return l
-	}
-	l.handler = h
-	return l
-}
-
-func (l *Logger) log(level Level, template string, fmtArgs []any, kvs ...any) error {
-	if !l.level.Enable(level) {
-		return nil
-	}
-
-	if l.handler != nil {
-		msg := getMessage(template, fmtArgs)
-		return l.Handle(l.ctx, l.w, level, msg, kvs...)
-	}
-	return nil
-}
-
-// Log writes a record using ctx for dynamic values. Caller depth adjustments
-// from ctx and the logger's context are added together; other context values
-// come only from ctx.
-func (l *Logger) Log(ctx context.Context, level Level, msg string, kvs ...any) error {
-	if !l.level.Enable(level) {
-		return nil
-	}
-
-	if l.handler != nil {
-		// Log has one fewer wrapper frame than the level-specific methods.
-		return l.Handle(AddCallerDepth(ctx, callerDepth(l.ctx)-1), l.w, level, msg, kvs...)
-	}
-	return nil
-}
-
-func (l *Logger) Handle(ctx context.Context, w io.Writer, level Level, msg string, kvs ...any) error {
-	return l.handler.Handle(ctx, w, level, msg, kvs...)
-}
-
-func (l *Logger) With(kvs ...any) *Logger {
-	if len(kvs) == 0 || l.handler == nil {
-		return l
-	}
-	l2 := l.clone()
-	l2.handler = l.handler.WithFields(l.ctx, kvsToFieldSlice(kvs)...)
-	return l2
-}
-
-func (l *Logger) WithFields(fields ...Field) *Logger {
-	if len(fields) == 0 || l.handler == nil {
-		return l
-	}
-	l2 := l.clone()
-	l2.handler = l.handler.WithFields(l.ctx, fields...)
-	return l2
+	cp.level.Store(l.level.Load())
+	return cp
 }
 
 func (l *Logger) WithGroup(name string) *Logger {
 	if name == "" || l.handler == nil {
 		return l
 	}
-	l2 := l.clone()
-	l2.handler = l.handler.WithGroup(name)
-	return l2
+	cp := l.clone()
+	cp.setHandler(l.handler.WithGroup(name))
+	return cp
 }
 
-func (l *Logger) WithContext(ctx context.Context) *Logger {
-	l2 := l.clone()
-	l2.ctx = ctx
-	return l2
+func (l *Logger) WithFields(fields ...Field) *Logger {
+	if len(fields) == 0 || l.handler == nil {
+		return l
+	}
+	cp := l.clone()
+	cp.setHandler(l.handler.WithFields(fields...))
+	return cp
 }
 
-// Debug logs a message at debug level.
+func (l *Logger) With(kvs ...any) *Logger {
+	if len(kvs) == 0 || l.handler == nil {
+		return l
+	}
+	cp := l.clone()
+	cp.setHandler(l.handler.WithFields(argsToFieldSlice(kvs)...))
+	return cp
+}
+
+// WithCallerSkip returns a derived Logger with its caller skip adjusted by delta.
+func (l *Logger) WithCallerSkip(delta int) *Logger {
+	if delta == 0 {
+		return l
+	}
+	cp := l.clone()
+	cp.callerSkip += delta
+	return cp
+}
+
+// Log emits a structured record with ctx for dynamic Valuer evaluation.
+func (l *Logger) Log(ctx context.Context, level Level, msg string, kvs ...any) error {
+	return l.log(ctx, level, msg, nil, kvs)
+}
+
+// Write implements io.Writer by logging p at LevelInfo.
+// A single trailing newline (and preceding '\r', if present) is stripped so
+// standard library loggers such as log.New(l, "", 0) do not emit escaped
+// trailing newlines.
+func (l *Logger) Write(p []byte) (int, error) {
+	msg := p
+	if len(msg) > 0 && msg[len(msg)-1] == '\n' {
+		msg = msg[:len(msg)-1]
+		if len(msg) > 0 && msg[len(msg)-1] == '\r' {
+			msg = msg[:len(msg)-1]
+		}
+	}
+	if err := l.log(nil, LevelInfo, string(msg), nil, nil); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 func (l *Logger) Debug(args ...any) {
-	err := l.log(LevelDebug, "", args)
-	errorHandler(err)
+	errorHandler(l.log(nil, LevelDebug, "", args, nil))
 }
 
-// Debugf logs a message at debug level.
 func (l *Logger) Debugf(format string, args ...any) {
-	err := l.log(LevelDebug, format, args)
-	errorHandler(err)
+	errorHandler(l.log(nil, LevelDebug, format, args, nil))
 }
 
-// DebugS logs a message at debug level with key vals.
-func (l *Logger) DebugS(msg string, kvs ...any) {
-	err := l.log(LevelDebug, msg, nil, kvs...)
-	errorHandler(err)
+func (l *Logger) Debugw(msg string, kvs ...any) {
+	errorHandler(l.log(nil, LevelDebug, msg, nil, kvs))
 }
 
-// Info logs a message at info level.
 func (l *Logger) Info(args ...any) {
-	err := l.log(LevelInfo, "", args)
-	errorHandler(err)
+	errorHandler(l.log(nil, LevelInfo, "", args, nil))
 }
 
-// Infof logs a message at info level.
 func (l *Logger) Infof(format string, args ...any) {
-	err := l.log(LevelInfo, format, args)
-	errorHandler(err)
+	errorHandler(l.log(nil, LevelInfo, format, args, nil))
 }
 
-// InfoS logs a message at info level with key vals.
-func (l *Logger) InfoS(msg string, kvs ...any) {
-	err := l.log(LevelInfo, msg, nil, kvs...)
-	errorHandler(err)
+func (l *Logger) Infow(msg string, kvs ...any) {
+	errorHandler(l.log(nil, LevelInfo, msg, nil, kvs))
 }
 
-// Warn logs a message at warn level.
 func (l *Logger) Warn(args ...any) {
-	err := l.log(LevelWarn, "", args)
-	errorHandler(err)
+	errorHandler(l.log(nil, LevelWarn, "", args, nil))
 }
 
-// Warnf logs a message at warn level.
 func (l *Logger) Warnf(format string, args ...any) {
-	err := l.log(LevelWarn, format, args)
-	errorHandler(err)
+	errorHandler(l.log(nil, LevelWarn, format, args, nil))
 }
 
-// WarnS logs a message at warn level with key vals.
-func (l *Logger) WarnS(msg string, kvs ...any) {
-	err := l.log(LevelWarn, msg, nil, kvs...)
-	errorHandler(err)
+func (l *Logger) Warnw(msg string, kvs ...any) {
+	errorHandler(l.log(nil, LevelWarn, msg, nil, kvs))
 }
 
-// Error logs a message at error level.
 func (l *Logger) Error(args ...any) {
-	err := l.log(LevelError, "", args)
-	errorHandler(err)
+	errorHandler(l.log(nil, LevelError, "", args, nil))
 }
 
-// Errorf logs a formatted message at error level.
 func (l *Logger) Errorf(format string, args ...any) {
-	err := l.log(LevelError, format, args)
-	errorHandler(err)
+	errorHandler(l.log(nil, LevelError, format, args, nil))
 }
 
-// ErrorS logs a message at error level with key vals.
-func (l *Logger) ErrorS(msg string, kvs ...any) {
-	err := l.log(LevelError, msg, nil, kvs...)
-	errorHandler(err)
+func (l *Logger) Errorw(msg string, kvs ...any) {
+	errorHandler(l.log(nil, LevelError, msg, nil, kvs))
 }
 
-// Fatal logs a message at fatal level.
 func (l *Logger) Fatal(args ...any) {
-	err := l.log(LevelFatal, "", args)
-	errorHandler(err)
-
+	errorHandler(l.log(nil, LevelFatal, "", args, nil))
 	exitFunc(1)
 }
 
-// Fatalf logs a formatted message at fatal level.
 func (l *Logger) Fatalf(format string, args ...any) {
-	err := l.log(LevelFatal, format, args)
-	errorHandler(err)
-
+	errorHandler(l.log(nil, LevelFatal, format, args, nil))
 	exitFunc(1)
 }
 
-// FatalS logs a message at fatal level with key vals.
-func (l *Logger) FatalS(msg string, kvs ...any) {
-	err := l.log(LevelFatal, msg, nil, kvs...)
-	errorHandler(err)
-
+func (l *Logger) Fatalw(msg string, kvs ...any) {
+	errorHandler(l.log(nil, LevelFatal, msg, nil, kvs))
 	exitFunc(1)
 }
 
-// getMessage format with Sprint, Sprintf, or neither.
-func getMessage(template string, fmtArgs []interface{}) string {
+// log 是所有日志入口（Logger / WithContext / global / Printer）的唯一私有汇聚点。
+// 亮点：
+//  1. 配合 //go:noinline 固定自身栈帧，所有公开入口直接调 l.log（不互相嵌套调用），
+//     使任意入口到达业务调用点的固定偏移恒为 3，无需通过 context 传递或补偿深度；
+//  2. 单次按需采集 PC 窗口：无 Caller/Stack 字段时零开销跳过；单帧 skip=0 走标量 pc0（0 逃逸）；
+//     多帧或全栈借用 pcPool 复用 []uintptr，并在返回时丢弃超大容量的异常切片防常驻内存膨胀；
+//  3. 内置 Text/JSON Handler 走 l.builtin.handleKVs 直写快路径，跳过中间 Record 构造。
+//
+//go:noinline
+func (l *Logger) log(
+	ctx context.Context,
+	level Level,
+	template string,
+	fmtArgs []any,
+	kvs []any,
+) error {
+	if !l.Level().Enabled(level) || l.handler == nil {
+		return nil
+	}
+
+	// 合并预置字段（WithFields 阶段静态统计）与本次调用 kvs 的调用栈需求。
+	var need callsiteNeed
+	if l.builtin != nil {
+		need = l.builtin.callsite
+	}
+	if len(kvs) > 0 {
+		scanKVsCallsite(kvs, &need)
+	}
+
+	var pc0 uintptr
+	var pcs []uintptr
+	if need.needed() {
+		baseSkip := 3 + l.callerSkip
+		if baseSkip < 1 {
+			baseSkip = 1
+		}
+		if !need.full && need.frames == 1 {
+			var buf [1]uintptr
+			if runtime.Callers(baseSkip, buf[:]) > 0 {
+				pc0 = buf[0]
+			}
+		} else {
+			bufPtr := pcPool.Get().(*[]uintptr)
+			defer putPCPool(bufPtr)
+			pcs = capturePooledPCs(bufPtr, baseSkip, need)
+			if len(pcs) > 0 {
+				pc0 = pcs[0]
+			}
+		}
+	}
+
+	msg := getMessage(template, fmtArgs)
+	if l.builtin != nil {
+		return l.builtin.handleKVs(ctx, l.w, level, msg, pc0, pcs, kvs)
+	}
+
+	r := NewRecord(level, msg)
+	if len(pcs) > 0 {
+		r.setPCs(pcs)
+	} else if pc0 != 0 {
+		r.setPC(pc0)
+	}
+	if len(kvs) > 0 {
+		r.Add(kvs...)
+	}
+	return l.handler.Handle(ctx, l.w, r)
+}
+
+func putPCPool(bufPtr *[]uintptr) {
+	const maxPooledPCs = 256
+	if cap(*bufPtr) <= maxPooledPCs {
+		pcPool.Put(bufPtr)
+	}
+}
+
+func capturePooledPCs(bufPtr *[]uintptr, skip int, need callsiteNeed) []uintptr {
+	buf := *bufPtr
+	if !need.full {
+		if len(buf) < need.frames {
+			buf = make([]uintptr, need.frames)
+			*bufPtr = buf
+		}
+		n := runtime.Callers(skip+1, buf[:need.frames])
+		return buf[:n]
+	}
+	for {
+		n := runtime.Callers(skip+1, buf)
+		if n < len(buf) {
+			return buf[:n]
+		}
+		buf = make([]uintptr, len(buf)*2)
+		*bufPtr = buf
+	}
+}
+
+// scanKVsCallsite 扫描单条日志 kvs 中可能包含的 Caller/Stack 字段需求。
+// 由于 callerValue/stackValue 已收敛为未导出，调用栈字段只能以 Field（或 Group Field）
+// 形式传入，因此普通 "key", val 键值对直接 i += 2 跳过即可。
+func scanKVsCallsite(kvs []any, need *callsiteNeed) {
+	for i := 0; i < len(kvs); {
+		switch x := kvs[i].(type) {
+		case string:
+			i += 2
+		case Field:
+			need.addField(x)
+			i++
+		default:
+			i++
+		}
+	}
+}
+
+// getMessage formats with Sprint, Sprintf, or returns template directly.
+func getMessage(template string, fmtArgs []any) string {
 	if len(fmtArgs) == 0 {
 		return template
 	}
-
 	if template != "" {
 		return fmt.Sprintf(template, fmtArgs...)
 	}
-
 	if len(fmtArgs) == 1 {
 		if str, ok := fmtArgs[0].(string); ok {
 			return str
@@ -285,10 +357,7 @@ func getMessage(template string, fmtArgs []interface{}) string {
 }
 
 func errorHandler(err error) {
-	if err == nil {
-		return
-	}
-	if ErrorHandler != nil {
+	if err != nil && ErrorHandler != nil {
 		ErrorHandler(err)
 	}
 }

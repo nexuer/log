@@ -2,352 +2,456 @@ package log
 
 import (
 	"context"
-	"fmt"
-	"log/slog"
-	"reflect"
-	"slices"
+	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
-	"unsafe"
 )
 
-func TestKindString(t *testing.T) {
-	tests := []struct {
-		input Kind
-		want  string
-	}{
-		{
-			input: KindAny,
-			want:  "Any",
-		},
-		{
-			input: KindBool,
-			want:  "Bool",
-		},
-		{
-			input: KindDuration,
-			want:  "Duration",
-		},
-		{
-			input: KindFloat64,
-			want:  "Float64",
-		},
-		{
-			input: KindInt64,
-			want:  "Int64",
-		},
+type ctxKey string
 
-		{
-			input: KindString,
-			want:  "String",
-		},
-		{
-			input: KindTime,
-			want:  "Time",
-		},
-		{
-			input: KindUint64,
-			want:  "Uint64",
-		},
-		{
-			input: KindGroup,
-			want:  "Group",
-		},
-
-		{
-			input: KindValuer,
-			want:  "Valuer",
-		},
-		{
-			input: KindSource,
-			want:  "Source",
-		},
-	}
-
-	for i, tt := range tests {
-		if got := tt.input.String(); got != tt.want {
-			t.Errorf("#%d Level.String() = %v, want %v", i, got, tt.want)
-		}
-	}
+type stubValuer struct {
+	called *int
+	fn     func(ctx context.Context) Value
 }
 
-var testTime = time.Date(2000, 1, 2, 3, 4, 5, 0, time.UTC)
-
-func TestValueEqual(t *testing.T) {
-	var x, y int
-
-	vals := []Value{
-		{},
-		Int64Value(1),
-		Int64Value(2),
-		Float64Value(3.5),
-		Float64Value(3.7),
-		BoolValue(true),
-		BoolValue(false),
-		TimeValue(testTime),
-		TimeValue(time.Time{}),
-		TimeValue(time.Date(2001, 1, 2, 3, 4, 5, 0, time.UTC)),
-		TimeValue(time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)),            // overflows nanoseconds
-		TimeValue(time.Date(1715, 6, 13, 0, 25, 26, 290448384, time.UTC)), // overflowed value
-		AnyValue(&x),
-		AnyValue(&y),
-		GroupValue(Bool("b", true), Int("i", 3)),
-		GroupValue(Bool("b", true), Int("i", 4)),
-		GroupValue(Bool("b", true), Int("j", 4)),
-		DurationValue(3 * time.Second),
-		DurationValue(2 * time.Second),
-		StringValue("foo"),
-		StringValue("fuu"),
+func (v stubValuer) LogValue(ctx context.Context) Value {
+	if v.called != nil {
+		*v.called++
 	}
-	for i, v1 := range vals {
-		for j, v2 := range vals {
-			got := v1.Equal(v2)
-			want := i == j
-			if got != want {
-				t.Errorf("%v.Equal(%v): got %t, want %t", v1, v2, got, want)
+	return v.fn(ctx)
+}
+
+func TestSetAndDefaultTimeFormat(t *testing.T) {
+	orig := DefaultTimeFormat()
+	t.Cleanup(func() { SetDefaultTimeFormat(orig) })
+
+	t.Run("initial_default_is_RFC3339", func(t *testing.T) {
+		if got := DefaultTimeFormat(); got != time.RFC3339 {
+			t.Fatalf("DefaultTimeFormat() = %q, want %q", got, time.RFC3339)
+		}
+	})
+
+	t.Run("set_custom_layout", func(t *testing.T) {
+		SetDefaultTimeFormat(time.RFC3339Nano)
+		if got := DefaultTimeFormat(); got != time.RFC3339Nano {
+			t.Fatalf("DefaultTimeFormat() = %q, want %q", got, time.RFC3339Nano)
+		}
+	})
+
+	t.Run("empty_layout_resets_to_RFC3339", func(t *testing.T) {
+		SetDefaultTimeFormat("")
+		if got := DefaultTimeFormat(); got != time.RFC3339 {
+			t.Fatalf("DefaultTimeFormat() after SetDefaultTimeFormat(\"\") = %q, want %q", got, time.RFC3339)
+		}
+	})
+}
+
+func TestValueKindAndString(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	errSample := errors.New("connection refused")
+
+	tests := []struct {
+		name     string
+		val      Value
+		wantKind Kind
+		wantStr  string
+	}{
+		{"zero_nil", Value{}, KindAny, "<nil>"},
+		{"string", StringValue("hello"), KindString, "hello"},
+		{"empty_string", StringValue(""), KindString, ""},
+		{"int", IntValue(-42), KindInt64, "-42"},
+		{"int64_max", Int64Value(math.MaxInt64), KindInt64, "9223372036854775807"},
+		{"uint64_max", Uint64Value(math.MaxUint64), KindUint64, "18446744073709551615"},
+		{"float64", Float64Value(3.14), KindFloat64, "3.14"},
+		{"bool_true", BoolValue(true), KindBool, "true"},
+		{"bool_false", BoolValue(false), KindBool, "false"},
+		{"duration", DurationValue(150 * time.Millisecond), KindDuration, "150ms"},
+		{"time_utc", TimeValue(now), KindTime, "2026-12-07T10:00:00Z"},
+		{"format_time_custom", FormatTimeValue(now, "2006-01-02"), KindTime, "2026-12-07"},
+		{"time_zero", TimeValue(time.Time{}), KindTime, "0001-01-01T00:00:00Z"},
+		{"time_zero_custom_layout", FormatTimeValue(time.Time{}, "2006-01-02"), KindTime, "0001-01-01"},
+		{"error", ErrorValue(errSample), KindError, "connection refused"},
+		{"error_nil", ErrorValue(nil), KindError, "<nil>"},
+		{"kind_wrapped_as_any", AnyValue(KindString), KindAny, "5"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.val.Kind(); got != tc.wantKind {
+				t.Errorf("Value.Kind() = %v, want %v", got, tc.wantKind)
 			}
-		}
-	}
-}
-
-func TestValueEqualNonComparableAny(t *testing.T) {
-	tests := []struct {
-		name        string
-		left, right any
-		want        bool
-	}{
-		{name: "equal slice", left: []int{1, 2}, right: []int{1, 2}, want: true},
-		{name: "different slice", left: []int{1, 2}, right: []int{2, 1}},
-		{name: "equal map", left: map[string]int{"a": 1}, right: map[string]int{"a": 1}, want: true},
-		{name: "different map", left: map[string]int{"a": 1}, right: map[string]int{"a": 2}},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if got := AnyValue(test.left).Equal(AnyValue(test.right)); got != test.want {
-				t.Fatalf("Equal() = %v, want %v", got, test.want)
+			if got := tc.val.String(); got != tc.wantStr {
+				t.Errorf("Value.String() = %q, want %q", got, tc.wantStr)
 			}
 		})
 	}
 }
 
-func TestSourceValueStringAndEqual(t *testing.T) {
-	source := &Source{Function: "example.fn", File: "example.go", Line: 42}
-	equalSource := &Source{Function: "example.fn", File: "example.go", Line: 42}
-	differentSource := &Source{Function: "example.fn", File: "example.go", Line: 43}
+func TestValueTypedAccessors(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Nanosecond)
+	errSample := errors.New("boom")
 
-	if got, want := SourceValue(source).String(), "example.go:42"; got != want {
-		t.Fatalf("String() = %q, want %q", got, want)
-	}
-	if !SourceValue(source).Equal(SourceValue(equalSource)) {
-		t.Fatal("equal sources reported unequal")
-	}
-	if SourceValue(source).Equal(SourceValue(differentSource)) {
-		t.Fatal("different sources reported equal")
-	}
-	if !SourceValue(nil).Equal(SourceValue(nil)) {
-		t.Fatal("nil sources reported unequal")
-	}
-	if got, want := SourceValue(nil).String(), "<nil>"; got != want {
-		t.Fatalf("nil Source String() = %q, want %q", got, want)
-	}
-}
-
-func TestValueString(t *testing.T) {
-	for _, test := range []struct {
-		v    Value
-		want string
-	}{
-		{Int64Value(-3), "-3"},
-		{Uint64Value(1), "1"},
-		{Float64Value(.15), "0.15"},
-		{BoolValue(true), "true"},
-		{StringValue("foo"), "foo"},
-		{TimeValue(testTime), "2000-01-02 03:04:05 +0000 UTC"},
-		{AnyValue(time.Duration(3 * time.Second)), "3s"},
-		{ValuerValue(Caller(0)), "<Valuer>"},
-		{ValuerValue(Timestamp(time.RFC3339)), "<Valuer>"},
-		{GroupValue(Int("a", 1), Bool("b", true)), "[a=1 b=true]"},
-		{SourceValue(&Source{File: "example.go", Line: 42}), "example.go:42"},
-		{SourceValue(nil), "<nil>"},
-	} {
-		if got := test.v.String(); got != test.want {
-			t.Errorf("%#v:\ngot  %q\nwant %q", test.v, got, test.want)
+	t.Run("Int64", func(t *testing.T) {
+		if got := IntValue(-7).Int64(); got != -7 {
+			t.Errorf("IntValue(-7).Int64() = %d, want -7", got)
 		}
-	}
+	})
+	t.Run("Uint64", func(t *testing.T) {
+		if got := Uint64Value(7).Uint64(); got != 7 {
+			t.Errorf("Uint64Value(7).Uint64() = %d, want 7", got)
+		}
+	})
+	t.Run("Float64", func(t *testing.T) {
+		if got := Float64Value(2.5).Float64(); got != 2.5 {
+			t.Errorf("Float64Value(2.5).Float64() = %v, want 2.5", got)
+		}
+	})
+	t.Run("Bool", func(t *testing.T) {
+		if got := BoolValue(true).Bool(); !got {
+			t.Errorf("BoolValue(true).Bool() = %v, want true", got)
+		}
+	})
+	t.Run("Duration", func(t *testing.T) {
+		if got := DurationValue(time.Minute).Duration(); got != time.Minute {
+			t.Errorf("DurationValue(1m).Duration() = %v, want 1m", got)
+		}
+	})
+	t.Run("Time", func(t *testing.T) {
+		if got := TimeValue(now).Time(); !got.Equal(now) {
+			t.Errorf("TimeValue(%v).Time() = %v, want %v", now, got, now)
+		}
+	})
+	t.Run("Error", func(t *testing.T) {
+		if got := ErrorValue(errSample).Error(); got != errSample {
+			t.Errorf("ErrorValue(%v).Error() = %v, want %v", errSample, got, errSample)
+		}
+		if got := ErrorValue(nil).Error(); got != nil {
+			t.Errorf("ErrorValue(nil).Error() = %v, want nil", got)
+		}
+		if got := ErrorValue(nil).Any(); got != nil {
+			t.Errorf("ErrorValue(nil).Any() = %v, want nil", got)
+		}
+	})
+	t.Run("Any_unwraps_Kind", func(t *testing.T) {
+		if got := AnyValue(KindBool).Any(); got != KindBool {
+			t.Errorf("AnyValue(KindBool).Any() = %v (%T), want KindBool", got, got)
+		}
+	})
 }
 
-func TestAnyValue(t *testing.T) {
-	for _, test := range []struct {
+func TestAnyValueConversions(t *testing.T) {
+	now := time.Now().UTC()
+	errSample := errors.New("boom")
+
+	cases := []struct {
+		name string
 		in   any
 		want Value
 	}{
-		{1, IntValue(1)},
-		{1.5, Float64Value(1.5)},
-		{float32(2.5), Float64Value(2.5)},
-		{"s", StringValue("s")},
-		{true, BoolValue(true)},
-		{testTime, TimeValue(testTime)},
-		{time.Hour, DurationValue(time.Hour)},
-		{[]Field{Int("i", 3)}, GroupValue(Int("i", 3))},
-		{IntValue(4), IntValue(4)},
-		{uint(2), Uint64Value(2)},
-		{uint8(3), Uint64Value(3)},
-		{uint16(4), Uint64Value(4)},
-		{uint32(5), Uint64Value(5)},
-		{uint64(6), Uint64Value(6)},
-		{uintptr(7), Uint64Value(7)},
-		{int8(8), Int64Value(8)},
-		{int16(9), Int64Value(9)},
-		{int32(10), Int64Value(10)},
-		{int64(11), Int64Value(11)},
-	} {
-		got := AnyValue(test.in)
-		if !got.Equal(test.want) {
-			t.Errorf("%v (%[1]T): got %v (kind %s), want %v (kind %s)",
-				test.in, got, got.Kind(), test.want, test.want.Kind())
+		{"string", "abc", StringValue("abc")},
+		{"int", int(1), Int64Value(1)},
+		{"int8", int8(2), Int64Value(2)},
+		{"int16", int16(3), Int64Value(3)},
+		{"int32", int32(4), Int64Value(4)},
+		{"int64", int64(5), Int64Value(5)},
+		{"uint", uint(6), Uint64Value(6)},
+		{"uint8", uint8(7), Uint64Value(7)},
+		{"uint16", uint16(8), Uint64Value(8)},
+		{"uint32", uint32(9), Uint64Value(9)},
+		{"uint64", uint64(10), Uint64Value(10)},
+		{"uintptr", uintptr(11), Uint64Value(11)},
+		{"float32", float32(1.5), Float64Value(1.5)},
+		{"float64", float64(2.5), Float64Value(2.5)},
+		{"bool", true, BoolValue(true)},
+		{"duration", time.Second, DurationValue(time.Second)},
+		{"time", now, TimeValue(now)},
+		{"error", errSample, ErrorValue(errSample)},
+		{"already_Value", StringValue("wrapped"), StringValue("wrapped")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := AnyValue(tc.in)
+			if !got.Equal(tc.want) {
+				t.Errorf("AnyValue(%#v) = %v (%v), want %v (%v)", tc.in, got, got.Kind(), tc.want, tc.want.Kind())
+			}
+		})
+	}
+}
+
+func TestValueAccessorMismatchPanics(t *testing.T) {
+	v := StringValue("not-a-number")
+	cases := []struct {
+		name string
+		call func()
+	}{
+		{"Int64", func() { _ = v.Int64() }},
+		{"Uint64", func() { _ = v.Uint64() }},
+		{"Float64", func() { _ = v.Float64() }},
+		{"Bool", func() { _ = v.Bool() }},
+		{"Duration", func() { _ = v.Duration() }},
+		{"Time", func() { _ = v.Time() }},
+		{"Group", func() { _ = v.Group() }},
+		{"Error", func() { _ = v.Error() }},
+		{"Caller", func() { _ = v.Caller(0) }},
+		{"Stack", func() { _ = v.Stack() }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Errorf("StringValue.%s() did not panic", tc.name)
+				}
+			}()
+			tc.call()
+		})
+	}
+}
+
+func TestValueCaller(t *testing.T) {
+	t.Run("pack_short_caller", func(t *testing.T) {
+		v := callerValue(0)
+		if v.Kind() != KindCaller {
+			t.Fatalf("Kind() = %v, want KindCaller", v.Kind())
 		}
-	}
-}
-
-func TestValueAny(t *testing.T) {
-	for _, want := range []any{
-		nil,
-		LevelDebug + 100,
-		time.UTC, // time.Locations treated specially...
-		KindBool, // ...as are Kinds
-		[]Field{Int("a", 1)},
-		int64(2),
-		uint64(3),
-		true,
-		time.Minute,
-		time.Time{},
-		3.14,
-		"foo",
-	} {
-		v := AnyValue(want)
-		got := v.Any()
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("got %v, want %v", got, want)
+		skip, full := v.caller()
+		if skip != 0 || full {
+			t.Fatalf("caller() = (%d, %v), want (0, false)", skip, full)
 		}
-	}
+	})
+
+	t.Run("pack_full_caller", func(t *testing.T) {
+		v := fullCallerValue(3)
+		skip, full := v.caller()
+		if skip != 3 || !full {
+			t.Fatalf("caller() = (%d, %v), want (3, true)", skip, full)
+		}
+	})
+
+	t.Run("negative_skip_clamped_to_zero", func(t *testing.T) {
+		v := fullCallerValue(-5)
+		skip, full := v.caller()
+		if skip != 0 || !full {
+			t.Fatalf("caller() = (%d, %v), want (0, true)", skip, full)
+		}
+	})
+
+	t.Run("format_short_filename", func(t *testing.T) {
+		// Value.String() 内部经过 Value.append() 多一层调用栈，需 skip=1 指向当前测试文件
+		got := callerValue(2).String()
+		if !strings.HasPrefix(got, "value_test.go:") {
+			t.Errorf("callerValue(1).String() = %q, want prefix %q", got, "value_test.go:")
+		}
+	})
+
+	t.Run("format_full_filename", func(t *testing.T) {
+		got := fullCallerValue(2).String()
+		if !strings.Contains(got, "/value_test.go:") {
+			t.Errorf("fullCallerValue(1).String() = %q, want path containing %q", got, "/value_test.go:")
+		}
+	})
+
+	t.Run("equal", func(t *testing.T) {
+		if !callerValue(2).Equal(callerValue(2)) {
+			t.Error("callerValue(2) should equal callerValue(2)")
+		}
+		if callerValue(2).Equal(fullCallerValue(2)) {
+			t.Error("callerValue(2) must not equal fullCallerValue(2)")
+		}
+	})
 }
 
-type replace struct {
-	v Value
+func TestValueStack(t *testing.T) {
+	t.Run("pack_skip_and_nFrames", func(t *testing.T) {
+		v := stackValue(2, 10)
+		if v.Kind() != KindStack {
+			t.Fatalf("Kind() = %v, want KindStack", v.Kind())
+		}
+		skip, nFrames := v.stackConfig()
+		if skip != 2 || nFrames != 10 {
+			t.Fatalf("stackConfig() = (%d, %d), want (2, 10)", skip, nFrames)
+		}
+	})
+
+	t.Run("negative_inputs_clamped_to_zero", func(t *testing.T) {
+		v := stackValue(-3, -5)
+		skip, nFrames := v.stackConfig()
+		if skip != 0 || nFrames != 0 {
+			t.Fatalf("stackConfig() = (%d, %d), want (0, 0)", skip, nFrames)
+		}
+	})
+
+	t.Run("capture_frames_and_limit_nFrames", func(t *testing.T) {
+		frames := stackValue(0, 2).Stack()
+		if len(frames) == 0 || len(frames) > 2 {
+			t.Fatalf("len(stackValue(0, 2).Stack()) = %d, want 1..2", len(frames))
+		}
+		if !strings.HasSuffix(frames[0].File, "value_test.go") {
+			t.Errorf("top frame file = %q, want suffix %q", frames[0].File, "value_test.go")
+		}
+	})
+
+	t.Run("skip_advances_top_frame", func(t *testing.T) {
+		helper := func() []string {
+			f0 := stackValue(0, 1).Stack()
+			f1 := stackValue(1, 1).Stack()
+			return []string{f0[0].Function, f1[0].Function}
+		}
+		fns := helper()
+		if fns[0] == fns[1] {
+			t.Errorf("skip=1 top frame (%q) should differ from skip=0 (%q)", fns[1], fns[0])
+		}
+		if !strings.Contains(fns[1], "TestValueStack") {
+			t.Errorf("skip=1 top frame = %q, want function containing TestValueStack", fns[1])
+		}
+	})
+
+	t.Run("string_format_and_equal", func(t *testing.T) {
+		s := stackValue(0, 2).String()
+		if !strings.Contains(s, "value_test.go:") || strings.HasSuffix(s, "\n") {
+			t.Errorf("StackValue.String() = %q, want 'func\\n\\tfile:line' without trailing newline", s)
+		}
+		if !stackValue(1, 5).Equal(stackValue(1, 5)) {
+			t.Error("stackValue(1, 5) should equal stackValue(1, 5)")
+		}
+		if stackValue(1, 5).Equal(stackValue(1, 6)) {
+			t.Error("stackValue(1, 5) must not equal stackValue(1, 6)")
+		}
+	})
 }
 
-func replacedValuer(value Value) Valuer {
-	return func(ctx context.Context) Value {
-		return value
-	}
+func TestValueResolve(t *testing.T) {
+	ctx := context.WithValue(context.Background(), ctxKey("req_id"), "req-1001")
+	t.Run("chained_valuers_propagate_context", func(t *testing.T) {
+		calls := 0
+		v := ValuerValue(stubValuer{
+			called: &calls,
+			fn: func(c context.Context) Value {
+				return ValuerValue(ValuerFunc(func(c context.Context) Value {
+					calls++
+					return StringValue(c.Value(ctxKey("req_id")).(string))
+				}))
+			},
+		})
+		got := v.Resolve(ctx)
+		if calls != 2 || got.Kind() != KindString || got.String() != "req-1001" {
+			t.Fatalf("Resolve() = %q (kind=%v, calls=%d), want \"req-1001\" (KindString, calls=2)", got.String(), got.Kind(), calls)
+		}
+	})
+
+	t.Run("nil_valuer_returns_nil_value", func(t *testing.T) {
+		got := ValuerValue(nil).Resolve(ctx)
+		if got.Kind() != KindAny || got.Any() != nil {
+			t.Fatalf("ValuerValue(nil).Resolve() = %v, want nil Value", got)
+		}
+	})
+
+	t.Run("panic_recovered_as_KindError", func(t *testing.T) {
+		panicVal := ValuerValue(ValuerFunc(func(context.Context) Value {
+			panic("valuer exploded")
+		}))
+		got := panicVal.Resolve(ctx)
+		if got.Kind() != KindError || !strings.Contains(got.Error().Error(), "LogValue panicked") {
+			t.Fatalf("Resolve() on panic = %v (kind=%v), want KindError with panic stack", got, got.Kind())
+		}
+	})
+
+	t.Run("infinite_recursion_stopped_at_maxLogValues", func(t *testing.T) {
+		var loop Value
+		loop = ValuerValue(ValuerFunc(func(context.Context) Value {
+			return loop
+		}))
+		got := loop.Resolve(ctx)
+		if got.Kind() != KindError || !strings.Contains(got.Error().Error(), "too many times") {
+			t.Fatalf("Resolve() on infinite loop = %v (kind=%v), want KindError", got, got.Kind())
+		}
+	})
 }
 
-func panickingValuer() Valuer {
-	return func(ctx context.Context) Value {
-		panic("panicking")
-	}
+func TestValueZeroAllocations(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("scalar_and_caller_constructors", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = StringValue("hello")
+			_ = IntValue(42)
+			_ = Int64Value(42)
+			_ = Uint64Value(42)
+			_ = Float64Value(3.14)
+			_ = BoolValue(true)
+			_ = DurationValue(time.Second)
+			_ = TimeValue(now)
+			_ = callerValue(2)
+			_ = fullCallerValue(2)
+			_ = stackValue(1, 8)
+		})
+		if allocs != 0 {
+			t.Errorf("constructors allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("appendCaller_no_extra_alloc_beyond_runtime_Caller", func(t *testing.T) {
+		buf := make([]byte, 0, 128)
+		cVal := callerValue(0)
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = cVal.appendCaller(buf[:0], 0)
+		})
+		// Go 标准库 runtime.Caller 内部固定有 2 次分配（rpc 切片 + Frames），appendCaller 本身 0 额外分配
+		if allocs > 2 {
+			t.Errorf("appendCaller allocs = %v, want <= 2", allocs)
+		}
+	})
+
+	t.Run("appendTime_zero_alloc", func(t *testing.T) {
+		buf := make([]byte, 0, 128)
+		tVal := TimeValue(now)
+		allocs := testing.AllocsPerRun(100, func() {
+			ts, layout := tVal.timestamp()
+			_ = ts.AppendFormat(buf[:0], layout)
+		})
+		if allocs != 0 {
+			t.Errorf("appendTime allocs = %v, want 0", allocs)
+		}
+	})
 }
 
-func fieldsEqual(as1, as2 []Field) bool {
-	return slices.EqualFunc(as1, as2, Field.Equal)
-}
-
-func TestValuer(t *testing.T) {
-	want := "replaced"
-	r := &replace{v: StringValue(want)}
-	v := AnyValue(replacedValuer(r.v))
-	if g, w := v.Kind(), KindValuer; g != w {
-		t.Errorf("got %s, want %s", g, w)
-	}
-	got := v.Valuer()(context.Background()).Any()
-	if got != want {
-		t.Errorf("got %#v, want %#v", got, want)
-	}
-	//
-	// Test Resolve.
-	got = v.Resolve(context.Background()).Any()
-	if got != want {
-		t.Errorf("got %#v, want %#v", got, want)
-	}
-	//
-	// Test Resolve max iteration.
-	//r.v = AnyValue(replacedValuer(r.v)) // create a cycle
-	//got = AnyValue(replacedValuer(r.v)).Resolve(context.Background()).Any()
-	//if _, ok := got.(error); !ok {
-	//	t.Errorf("expected error, got %T", got)
-	//}
-	//
-	// Groups are not recursively resolved.
-	c := Any("c", StringValue("d"))
-	v = AnyValue(replacedValuer(GroupValue(Int("a", 1), Group("b", c))))
-	got2 := v.Resolve(context.Background()).Any().([]Field)
-	want2 := []Field{Int("a", 1), Group("b", c)}
-	if !fieldsEqual(got2, want2) {
-		t.Errorf("got %v, want %v", got2, want2)
-	}
-	//
-	//// Verify that panics in Resolve are caught and turn into errors.
-	v = AnyValue(panickingValuer())
-	got = v.Resolve(context.Background()).Any()
-	gotErr, ok := got.(error)
-	if !ok {
-		t.Errorf("expected error, got %T", got)
-	}
-	// The error should provide some context information.
-	// We'll just check that this function name appears in it.
-	if got, want := gotErr.Error(), "valuer panicked"; !strings.Contains(got, want) {
-		t.Errorf("got %q, want substring %q", got, want)
-	}
-}
-
-func TestNilValuerResolve(t *testing.T) {
-	var valuer Valuer
-	resolved := ValuerValue(valuer).Resolve(context.Background())
-	if resolved.Kind() != KindAny || resolved.Any() != nil {
-		t.Fatalf("Resolve() = %#v (kind %s), want nil Any", resolved.Any(), resolved.Kind())
-	}
-}
-
-// A Value with "unsafe" strings is significantly faster:
-// safe:  1785 ns/op, 0 allocs
-// unsafe: 690 ns/op, 0 allocs
-
-// Run this with and without -tags unsafe_kvs to compare.
-func BenchmarkUnsafeStrings(b *testing.B) {
+func BenchmarkValueConstructors(b *testing.B) {
+	now := time.Now().UTC()
 	b.ReportAllocs()
-	dst := make([]Value, 100)
-	src := make([]Value, len(dst))
-	b.Logf("Value size = %d", unsafe.Sizeof(Value{}))
-	for i := range src {
-		src[i] = StringValue(fmt.Sprintf("string#%d", i))
-	}
-	b.ResetTimer()
-	var d string
 	for i := 0; i < b.N; i++ {
-		copy(dst, src)
-		for _, a := range dst {
-			d = a.String()
-		}
+		_ = StringValue("service-auth")
+		_ = Int64Value(200)
+		_ = BoolValue(true)
+		_ = TimeValue(now)
+		_ = callerValue(2)
 	}
-	_ = d
 }
 
-func BenchmarkSlogUnsafeStrings(b *testing.B) {
+func BenchmarkValueAppendTime(b *testing.B) {
+	v := TimeValue(time.Now().UTC())
+	buf := make([]byte, 0, 64)
 	b.ReportAllocs()
-	dst := make([]slog.Value, 100)
-	src := make([]slog.Value, len(dst))
-	b.Logf("Value size = %d", unsafe.Sizeof(slog.Value{}))
-	for i := range src {
-		src[i] = slog.StringValue(fmt.Sprintf("string#%d", i))
-	}
-	b.ResetTimer()
-	var d string
 	for i := 0; i < b.N; i++ {
-		copy(dst, src)
-		for _, a := range dst {
-			d = a.String()
-		}
+		buf = v.append(buf[:0])
 	}
-	_ = d
+}
+
+func BenchmarkValueAppendCaller(b *testing.B) {
+	v := callerValue(0)
+	buf := make([]byte, 0, 64)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		buf = v.appendCaller(buf[:0], 0)
+	}
+}
+
+func BenchmarkValueStack(b *testing.B) {
+	v := stackValue(0, 16)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = v.Stack()
+	}
 }

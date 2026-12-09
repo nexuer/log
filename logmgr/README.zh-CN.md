@@ -1,119 +1,109 @@
 # logmgr
 
-[English](./README.md) · [API 文档](https://pkg.go.dev/github.com/nexuer/log/logmgr) · [log](../README.zh-CN.md)
+[English](./README.md) · [简体中文](./README.zh-CN.md) · [核心 `log` 包](../README.zh-CN.md)
 
-log 的全局日志管理包，用于统一配置各模块的日志、管理日志文件和释放资源。
+基于 [`github.com/nexuer/log`](../README.zh-CN.md) 的应用级日志管理包，提供分作用域配置、命令行参数覆盖、运行时热更新与文件输出生命周期管理。
 
-不同模块可以使用各自的 scope，分别设置日志级别、格式和输出位置；
-配置相同的模块也可以共用一个 scope，在运行时一起调整。
+---
 
-## 特性
-
-- **分组配置**：同一 scope 下的 logger 共用配置。新 scope 默认继承 Init 的配置，也可以单独设置。
-- **使用方便**：初始化一次，各模块即可按名称获取 scope 和 logger，无需层层传递配置。
-- **运行时调整**：通过 Apply 修改整个 scope 的配置，之前获取并保存的 Printer 同样生效，无需重新获取。
-- **命令行配置**：可以统一调整所有 scope，也可以单独设置某个 scope。
-- **文件管理**：支持日志文件轮转，删除 logger 或 scope 时释放对应资源，程序退出时统一关闭。
-
-## 使用
+## 快速开始
 
 ```go
 package main
 
 import (
-    "flag"
+	"context"
+	"flag"
 
-    "github.com/nexuer/log"
-    "github.com/nexuer/log/logmgr"
+	"github.com/nexuer/log"
+	"github.com/nexuer/log/logmgr"
 )
 
 func main() {
-    logmgr.AddFlags(flag.CommandLine)
-    flag.Parse()
+	logmgr.AddFlags(flag.CommandLine)
+	flag.Parse()
 
-    logmgr.Init("server", logmgr.WithFields(log.DefaultFields...))
-    defer logmgr.Close()
+	logmgr.Init("app",
+		logmgr.WithLevel(log.LevelInfo),
+		logmgr.WithFormat(logmgr.TextFormat),
+		logmgr.WithFields(log.DefaultFields()...),
+	)
+	defer logmgr.Close()
 
-    http := logmgr.Logger("http")
-    http.Info("服务已启动")
+	// 注册业务作用域（自动继承 Init 配置）
+	db := logmgr.Register("db", logmgr.WithLevel(log.LevelWarn))
 
-    db := logmgr.Register("db",
-        logmgr.WithOutput(logmgr.FileOutput),
-        logmgr.WithFileDir("log/db"),
-    )
-    mysql := db.Logger("mysql")
-    mysql.Warn("查询较慢")
+	// 按名称获取日志对象
+	orderLog := logmgr.Logger("order") // 名称："app.order"
+	dbLog := db.Logger("mysql")        // 名称："db.mysql"
 
-    db.Apply(logmgr.WithLevel(log.LevelError))
+	orderLog.Info("service ready")
+	orderLog.WithContext(context.Background()).Infof("order %d created", 42)
+	dbLog.Warn("slow query")
+
+	// 运行时热更新（已获取的所有日志对象立即生效）
+	logmgr.Get().Apply(logmgr.WithLevel(log.LevelDebug))
 }
 ```
 
-### Scope 与 Printer
-
-Scope 将一组 logger 放在一起管理，统一设置日志级别、格式、输出位置、公共字段和文件轮转规则。
-配置相同的组件共用 scope，需要独立配置时再注册新的 scope。
-注册时会先继承 Init 的配置，再应用本次传入的配置选项。
-
-通过 logger 名称区分同一 scope 下的组件：
+## 常用配置
 
 ```go
-logmgr.Logger()                  // server
-logmgr.Logger("http")            // server.http
-logmgr.Get("db").Logger("mysql") // db.mysql
+logmgr.Init("app",
+	logmgr.WithLevel(log.LevelInfo),
+	logmgr.WithFormat(logmgr.JSONFormat),          // TextFormat | JSONFormat
+	logmgr.WithOutput(logmgr.FileOutput),          // StderrOutput | StdoutOutput | FileOutput
+	logmgr.WithFileDir("logs"),                    // 输出路径：<dir>/<name>.log
+	logmgr.WithFileSize(100),                      // 单位 MB（默认 512）
+	logmgr.WithFileBackups(10),                    // 最多保留旧备份数
+	logmgr.WithFileAge(7),                         // 最多保留天数
+	logmgr.WithFileRotation(24*time.Hour), // 按时间轮转
+	logmgr.WithFileCompress(true),                 // gzip 压缩旧备份
+	logmgr.WithFileMode(0o644),                    // 文件权限
+	logmgr.WithFields(log.Timestamp("ts")),        // 另有 AppendFields / WithKeyValues / AppendKeyValues
+	logmgr.WithReplacer(replacer),
+)
 ```
 
-`Logger` 返回 `log.Printer`，业务代码只负责打印日志，不能通过它添加或覆盖预设字段、修改配置或关闭资源。
+- 需要自定义输出（如单测）可使用 `WithWriter(w)`。
+- 使用 `logmgr.Get(name...)` / `logmgr.Lookup(name)` / `logmgr.Scopes()` 获取或查询已注册的作用域。
+- 使用 `logmgr.Remove(scope, loggers...)` 移除指定日志对象或作用域并关闭其文件句柄；进程退出前调用 `logmgr.Close()`。
 
-文件路径为 `<file-dir>/<完整 logger 名称>.log`。
-示例中的 mysql 写入 `log/db/db.mysql.log`。默认 scope 的配置也会应用到 `log.Default()`。
+## 命令行参数
 
-### 常用 API
-
-| API | 用途 |
-|---|---|
-| `Init(name, opts...)` | 初始化一次，创建默认 scope |
-| `Initialized()` | 判断是否已成功初始化，Close 后仍为 true |
-| `Logger(name...)` | 获取或创建默认 scope 下的 Printer |
-| `Register(name, opts...)` | 注册 scope，名称不能为空或重复 |
-| `Get(name...)` | 获取 scope，省略名称为默认 scope；不存在时 panic |
-| `Lookup(name)` / `Scopes()` | 查询 scope / 按名称列出 scope |
-| `scope.Logger(name...)` | 获取或创建 Printer，省略名称为 scope 的默认 logger |
-| `scope.Apply(opts...)` | 修改配置，之前获取的 Printer 也会使用新配置 |
-
-通过 `WithFields` 设置公共字段，`AppendFields` 追加公共字段。
-如果使用键值对，则选择 `WithKeyValues` / `AppendKeyValues`。完整配置选项见 API 文档。
-
-### 命令行配置
-
-在 Init 前调用 AddFlags 注册命令行参数，并完成参数解析：
-
-| 参数 | 默认值 |
-|---|---|
-| `--log-level` | `info` |
-| `--log-format` | `text` |
-| `--log-output` | `stderr` |
-| `--log-file-dir` | `log` |
-| `--log-file-size` | `512` MB；0 使用默认值 |
-| `--log-file-backups` | `0`，不限制 |
-| `--log-file-compress` | `false` |
+在 `Init` 之前调用 `logmgr.AddFlags(fs)` 并解析：
 
 ```sh
-app --log-format=json --log-set=db.level=warn
-app --log-set=output=file --log-set=db.file-dir=log/db
+./app \
+  --log-level=info \
+  --log-format=json \
+  --log-output=file \
+  --log-file-dir=/var/log/app \
+  --log-file-size=100 \
+  --log-file-backups=10 \
+  --log-file-age=7 \
+  --log-file-rotation=24h \
+  --log-file-compress \
+  --log-set=db.level=debug \
+  --log-set=db.format=text
 ```
 
-只有明确传入的命令行参数才会覆盖代码中的配置，针对某个 scope 的参数优先于全局参数。
-通过 Apply 调整配置时，命令行中已设置的选项仍然优先。
+**优先级**：`默认值 < Init < Register < 全局 Flag < --log-set 全局 < --log-set 作用域`
 
-### 释放资源
+## 性能测试
 
-```go
-logmgr.Remove("db", "mysql") // 删除指定 logger 并关闭输出
-logmgr.Remove("db", "")      // 删除 db 的默认 logger
-logmgr.Remove("db")          // 删除整个 scope 并关闭输出
+```sh
+go test -bench=. -benchmem -run='^$' ./logmgr
 ```
 
-目标不存在时直接返回。默认 scope 及其默认 logger 不允许删除；删除其他 scope 或 logger 后，不应继续使用原来的引用。
+记录一条带时间戳与从 `ctx` 提取 `req_id` 的日志：
 
-程序退出时先停止日志输出，再调用 Close。Close 关闭全部输出并清空注册表，
-重复调用不会报错；关闭后不能再注册 scope 或重新初始化。
+| 场景 | 耗时 | 内存分配 |
+| :--- | ---: | ---: |
+| 获取已缓存的日志对象（`Scope.Logger`） | 15.56 ns/op | **0 allocs/op** |
+| Text · `p.Info(...)` | 414.4 ns/op | **0 allocs/op** |
+| Text · `p.WithContext(ctx).Info(...)` | 435.1 ns/op | **0 allocs/op** |
+| Text · 并发 `bound.Info(...)` | 110.9 ns/op | **0 allocs/op** |
+| JSON · `p.Info(...)` | 386.1 ns/op | **0 allocs/op** |
+| JSON · `bound.Info(...)` | 398.1 ns/op | **0 allocs/op** |
+| JSON · 并发 `bound.Info(...)` | 70.65 ns/op | **0 allocs/op** |

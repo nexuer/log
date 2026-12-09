@@ -23,4 +23,15 @@ func Test(t *testing.T) {
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
+	if string(b.Bytes()) != want {
+		t.Errorf("Bytes() = %q, want %q", string(b.Bytes()), want)
+	}
+	b.SetLen(5)
+	if b.String() != "hello" {
+		t.Errorf("after SetLen(5): %q", b.String())
+	}
+	b.Reset()
+	if b.Len() != 0 {
+		t.Errorf("after Reset(): len=%d, want 0", b.Len())
+	}
 }

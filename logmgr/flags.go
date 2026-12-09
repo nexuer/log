@@ -3,7 +3,6 @@ package logmgr
 import (
 	"flag"
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -12,37 +11,18 @@ type flagValue struct {
 	set func(string) error
 }
 
-func (v flagValue) Set(s string) error {
-	return v.set(s)
-}
-
-func (v flagValue) String() string {
-	return ""
-}
-
-func (v flagValue) Type() string {
-	return v.typ
-}
+func (v flagValue) Set(s string) error { return v.set(s) }
+func (v flagValue) String() string     { return "" }
+func (v flagValue) Type() string       { return v.typ }
 
 type boolFlagValue struct {
 	set func(string) error
 }
 
-func (v boolFlagValue) Set(s string) error {
-	return v.set(s)
-}
-
-func (v boolFlagValue) String() string {
-	return ""
-}
-
-func (v boolFlagValue) Type() string {
-	return "bool"
-}
-
-func (v boolFlagValue) IsBoolFlag() bool {
-	return true
-}
+func (v boolFlagValue) Set(s string) error { return v.set(s) }
+func (v boolFlagValue) String() string     { return "" }
+func (v boolFlagValue) Type() string       { return "bool" }
+func (v boolFlagValue) IsBoolFlag() bool   { return true }
 
 type flags struct {
 	config *config
@@ -56,7 +36,7 @@ func newFlags() *flags {
 	}
 }
 
-// AddFlags registers global log flags and dynamic log-set flags.
+// AddFlags registers global log flags and dynamic --log-set flags.
 func (f *flags) AddFlags(fs *flag.FlagSet) {
 	if f.config == nil {
 		f.config = &config{}
@@ -64,9 +44,7 @@ func (f *flags) AddFlags(fs *flag.FlagSet) {
 	fs.Var(
 		flagValue{
 			typ: "level",
-			set: func(s string) error {
-				return parseConfigField(f.config, "level", s)
-			},
+			set: func(s string) error { return parseConfigField(f.config, "level", s) },
 		},
 		"log-level",
 		fmt.Sprintf("Set log `level`. One of: debug, info, warn, error, fatal (default %q)",
@@ -75,9 +53,7 @@ func (f *flags) AddFlags(fs *flag.FlagSet) {
 	fs.Var(
 		flagValue{
 			typ: "output",
-			set: func(s string) error {
-				return parseConfigField(f.config, "output", s)
-			},
+			set: func(s string) error { return parseConfigField(f.config, "output", s) },
 		},
 		"log-output",
 		fmt.Sprintf("Set log `output`. One of: stderr, stdout, file (default %q)", defaultOutput),
@@ -85,9 +61,7 @@ func (f *flags) AddFlags(fs *flag.FlagSet) {
 	fs.Var(
 		flagValue{
 			typ: "dir",
-			set: func(s string) error {
-				return parseConfigField(f.config, "file-dir", s)
-			},
+			set: func(s string) error { return parseConfigField(f.config, "file-dir", s) },
 		},
 		"log-file-dir",
 		fmt.Sprintf("Directory `dir` to store log files (default %q)", defaultFileDir),
@@ -95,9 +69,7 @@ func (f *flags) AddFlags(fs *flag.FlagSet) {
 	fs.Var(
 		flagValue{
 			typ: "format",
-			set: func(s string) error {
-				return parseConfigField(f.config, "format", s)
-			},
+			set: func(s string) error { return parseConfigField(f.config, "format", s) },
 		},
 		"log-format",
 		fmt.Sprintf("Set log `format` for all scopes. One of: text, json (default %q)", defaultFormat),
@@ -105,12 +77,7 @@ func (f *flags) AddFlags(fs *flag.FlagSet) {
 	fs.Var(
 		flagValue{
 			typ: "MB",
-			set: func(s string) error {
-				if _, err := strconv.ParseInt(s, 10, 64); err != nil {
-					return fmt.Errorf("invalid log file size %q: %w", s, err)
-				}
-				return parseConfigField(f.config, "file-size", s)
-			},
+			set: func(s string) error { return parseConfigField(f.config, "file-size", s) },
 		},
 		"log-file-size",
 		fmt.Sprintf("Maximum log file size in `MB`, 0 means the default value (default %d MB)", defaultFileSize),
@@ -118,21 +85,30 @@ func (f *flags) AddFlags(fs *flag.FlagSet) {
 	fs.Var(
 		flagValue{
 			typ: "count",
-			set: func(s string) error {
-				if _, err := strconv.ParseInt(s, 10, 64); err != nil {
-					return fmt.Errorf("invalid log file backups %q: %w", s, err)
-				}
-				return parseConfigField(f.config, "file-backups", s)
-			},
+			set: func(s string) error { return parseConfigField(f.config, "file-backups", s) },
 		},
 		"log-file-backups",
 		fmt.Sprintf("Maximum backup `count` to retain, 0 means unlimited (default %d)", defaultFileBackups),
 	)
 	fs.Var(
+		flagValue{
+			typ: "days",
+			set: func(s string) error { return parseConfigField(f.config, "file-age", s) },
+		},
+		"log-file-age",
+		"Maximum `days` to retain rotated log files, 0 means unlimited",
+	)
+	fs.Var(
+		flagValue{
+			typ: "duration",
+			set: func(s string) error { return parseConfigField(f.config, "file-rotation", s) },
+		},
+		"log-file-rotation",
+		"Time-based rotation `duration`, e.g. 24h, 0 disables time rotation",
+	)
+	fs.Var(
 		boolFlagValue{
-			set: func(s string) error {
-				return parseConfigField(f.config, "file-compress", s)
-			},
+			set: func(s string) error { return parseConfigField(f.config, "file-compress", s) },
 		},
 		"log-file-compress",
 		fmt.Sprintf("Enable gzip compression for rotated log files (default %t)", defaultFileCompress),

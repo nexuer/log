@@ -1,136 +1,111 @@
 package log
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync/atomic"
-	"time"
 )
 
-var (
-	// ErrorHandler is called whenever fails to write an event on its
-	// output. default an error is printed on the stderr. This handler must
-	// be thread safe and non-blocking.
-	ErrorHandler func(err error) = func(err error) {
-		_, _ = fmt.Fprintf(os.Stderr, "log error: %v\n", err)
-	}
-)
-
-var (
-	// DefaultCaller returns the call site for standard Logger APIs.
-	// Logging wrappers should adjust it with AddCallerDepth.
-	DefaultCaller = Caller(9)
-
-	// DefaultTimestamp is a Valuer that returns the current wallclock time.
-	DefaultTimestamp = Timestamp(time.RFC3339)
-
-	// DefaultFields is a read-only template for adding the default timestamp
-	// and caller fields. Callers must not mutate it or modify it concurrently.
-	DefaultFields = []Field{
-		Dynamic("ts", DefaultTimestamp),
-		Dynamic("caller", DefaultCaller),
-	}
-)
-
-type defaultLoggerState struct {
-	logger *Logger
-	global *Logger
+// ErrorHandler is called whenever writing a log record returns an error.
+// It must be safe for concurrent use.
+var ErrorHandler = func(err error) {
+	_, _ = fmt.Fprintf(os.Stderr, "log error: %v\n", err)
 }
 
-var defaultLogger atomic.Pointer[defaultLoggerState]
+// DefaultFields returns a fresh slice containing the default timestamp and caller fields.
+func DefaultFields() []Field {
+	return []Field{
+		Timestamp("ts"),
+		Caller("caller", 0),
+	}
+}
+
+var defaultLogger atomic.Pointer[Logger]
 
 func init() {
-	SetDefault(New(os.Stderr).WithFields(DefaultFields...))
+	SetDefault(New(WithWriter(os.Stderr)).WithFields(DefaultFields()...))
 }
 
-// SetDefault makes l the default [Logger], which is used by
-// the top-level functions [Info], [Debug] and so on.
+// SetDefault sets the package-level default Logger.
 func SetDefault(l *Logger) {
 	if l == nil {
 		return
 	}
-	defaultLogger.Store(&defaultLoggerState{
-		logger: l,
-		global: l.WithContext(AddCallerDepth(l.ctx, 1)),
-	})
+	defaultLogger.Store(l)
 }
 
-// Default returns the default [Logger].
+// Default returns the package-level default Logger.
 func Default() *Logger {
-	return defaultLogger.Load().logger
+	return defaultLogger.Load()
 }
 
-// Debug logs a message at debug level.
+// WithContext binds ctx to the package-level default Logger.
+func WithContext(ctx context.Context) ctxView {
+	return defaultLogger.Load().WithContext(ctx)
+}
+
+// 包级函数直接调用 defaultLogger.Load().log，避免经过 Logger.Info 等再包一层，
+// 从而与实例方法保持完全相同的调用栈深度，无需额外补偿 caller skip。
 func Debug(args ...any) {
-	defaultLogger.Load().global.Debug(args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelDebug, "", args, nil))
 }
 
-// Debugf logs a message at debug level.
 func Debugf(format string, args ...any) {
-	defaultLogger.Load().global.Debugf(format, args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelDebug, format, args, nil))
 }
 
-// DebugS logs a message at debug level with key vals.
-func DebugS(msg string, kvs ...any) {
-	defaultLogger.Load().global.DebugS(msg, kvs...)
+func Debugw(msg string, kvs ...any) {
+	errorHandler(defaultLogger.Load().log(nil, LevelDebug, msg, nil, kvs))
 }
 
-// Info logs a message at info level.
 func Info(args ...any) {
-	defaultLogger.Load().global.Info(args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelInfo, "", args, nil))
 }
 
-// Infof logs a message at info level.
 func Infof(format string, args ...any) {
-	defaultLogger.Load().global.Infof(format, args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelInfo, format, args, nil))
 }
 
-// InfoS logs a message at info level with key vals.
-func InfoS(msg string, kvs ...any) {
-	defaultLogger.Load().global.InfoS(msg, kvs...)
+func Infow(msg string, kvs ...any) {
+	errorHandler(defaultLogger.Load().log(nil, LevelInfo, msg, nil, kvs))
 }
 
-// Warn logs a message at warn level.
 func Warn(args ...any) {
-	defaultLogger.Load().global.Warn(args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelWarn, "", args, nil))
 }
 
-// Warnf logs a message at warn level.
 func Warnf(format string, args ...any) {
-	defaultLogger.Load().global.Warnf(format, args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelWarn, format, args, nil))
 }
 
-// WarnS logs a message at warn level with key vals.
-func WarnS(msg string, kvs ...any) {
-	defaultLogger.Load().global.WarnS(msg, kvs...)
+func Warnw(msg string, kvs ...any) {
+	errorHandler(defaultLogger.Load().log(nil, LevelWarn, msg, nil, kvs))
 }
 
-// Error logs a message at error level.
 func Error(args ...any) {
-	defaultLogger.Load().global.Error(args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelError, "", args, nil))
 }
 
-// Errorf logs a message at error level.
 func Errorf(format string, args ...any) {
-	defaultLogger.Load().global.Errorf(format, args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelError, format, args, nil))
 }
 
-// ErrorS logs a message at error level with key vals.
-func ErrorS(msg string, kvs ...any) {
-	defaultLogger.Load().global.ErrorS(msg, kvs...)
+func Errorw(msg string, kvs ...any) {
+	errorHandler(defaultLogger.Load().log(nil, LevelError, msg, nil, kvs))
 }
 
-// Fatal logs a message at fatal level.
 func Fatal(args ...any) {
-	defaultLogger.Load().global.Fatal(args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelFatal, "", args, nil))
+	exitFunc(1)
 }
 
-// Fatalf logs a message at fatal level.
 func Fatalf(format string, args ...any) {
-	defaultLogger.Load().global.Fatalf(format, args...)
+	errorHandler(defaultLogger.Load().log(nil, LevelFatal, format, args, nil))
+	exitFunc(1)
 }
 
-// FatalS logs a message at fatal level with key vals.
-func FatalS(msg string, kvs ...any) {
-	defaultLogger.Load().global.FatalS(msg, kvs...)
+func Fatalw(msg string, kvs ...any) {
+	errorHandler(defaultLogger.Load().log(nil, LevelFatal, msg, nil, kvs))
+	exitFunc(1)
 }

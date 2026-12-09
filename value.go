@@ -3,15 +3,36 @@ package log
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
-	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
+
+var defaultTimeFormat atomic.Pointer[string]
+
+func init() {
+	SetDefaultTimeFormat(time.RFC3339)
+}
+
+// SetDefaultTimeFormat 设置全局默认时间格式（线程安全）。
+// 如果传入空字符串，则重置为 time.RFC3339。
+func SetDefaultTimeFormat(layout string) {
+	if layout == "" {
+		layout = time.RFC3339
+	}
+	defaultTimeFormat.Store(&layout)
+}
+
+// DefaultTimeFormat 获取当前全局默认时间格式。
+func DefaultTimeFormat() string {
+	return *defaultTimeFormat.Load()
+}
 
 // Reference: https://github.com/golang/go/blob/master/src/log/slog/value.go
 
@@ -33,21 +54,11 @@ type Value struct {
 	// (This implies that Attrs cannot store values of type Kind, *time.Location
 	// or stringptr.)
 	any any
-
-	// custom type
-	kind Kind
 }
 
 type (
-	stringptr     *byte  // used in Value.any when the Value is a string
-	groupptr      *Field // used in Value.any when the Value is a []Attr
-	timestampSpec struct {
-		layout   string
-		location *time.Location
-	}
-	callerSpec struct {
-		fullFilename bool
-	}
+	stringptr *byte  // used in Value.any when the Value is a string
+	groupptr  *Field // used in Value.any when the Value is a []Attr
 )
 
 // Kind is the kind of a [Value].
@@ -56,56 +67,95 @@ type Kind int
 // KindAny is 0 so that a zero Value represents nil.
 
 const (
-	KindAny Kind = iota
-	KindBool
-	KindDuration
-	KindFloat64
-	KindInt64
-	KindString
-	KindTime
-	KindUint64
-	KindGroup
-
-	// KindValuer Use KindValuer instead of slog.kindLogValuer
-	KindValuer
-	KindSource
+	KindAny       Kind = Kind(slog.KindAny)
+	KindBool           = Kind(slog.KindBool)
+	KindDuration       = Kind(slog.KindDuration)
+	KindFloat64        = Kind(slog.KindFloat64)
+	KindInt64          = Kind(slog.KindInt64)
+	KindString         = Kind(slog.KindString)
+	KindTime           = Kind(slog.KindTime)
+	KindUint64         = Kind(slog.KindUint64)
+	KindGroup          = Kind(slog.KindGroup)
+	KindLogValuer      = Kind(slog.KindLogValuer)
 )
 
-var kindStrings = []string{
-	"Any",
-	"Bool",
-	"Duration",
-	"Float64",
-	"Int64",
-	"String",
-	"Time",
-	"Uint64",
-	"Group",
-	"Valuer",
-	"Source",
-}
+// 自定义扩展 Kind：从 32 开始，为标准库未来新增枚举预留 10~31 空间
+
+const (
+	KindValuer Kind = iota + 32 // 32
+	KindCaller
+	KindStack
+	KindError
+)
 
 func (k Kind) String() string {
-	if k >= 0 && int(k) < len(kindStrings) {
-		return kindStrings[k]
+	switch k {
+	case KindAny:
+		return "Any"
+	case KindBool:
+		return "Bool"
+	case KindDuration:
+		return "Duration"
+	case KindFloat64:
+		return "Float64"
+	case KindInt64:
+		return "Int64"
+	case KindString:
+		return "String"
+	case KindTime:
+		return "Time"
+	case KindUint64:
+		return "Uint64"
+	case KindGroup:
+		return "Group"
+	case KindLogValuer:
+		return "LogValuer"
+	case KindValuer:
+		return "Valuer"
+	case KindCaller:
+		return "Caller"
+	case KindStack:
+		return "Stack"
+	case KindError:
+		return "Error"
+	default:
+		return "<unknown log.Kind>"
 	}
-	return "<unknown log.Kind>"
 }
+
+// Unexported version of Kind, just so we can store Kinds in Values.
+// (No user-provided value has this type.)
+type kind Kind
 
 // Kind returns v's Kind.
 func (v Value) Kind() Kind {
-	return v.kind
+	switch x := v.any.(type) {
+	case Kind:
+		return x
+	case stringptr:
+		return KindString
+	case *timestamp, timeTime:
+		return KindTime
+	case groupptr:
+		return KindGroup
+	case Valuer:
+		return KindValuer
+	case slog.LogValuer:
+		return KindLogValuer
+	case error:
+		return KindError
+	case kind: // a kind is just a wrapper for a Kind
+		return KindAny
+	default:
+		return KindAny
+	}
 }
 
 //////////////// Constructors
 
 // StringValue returns a new [Value] for a string.
 func StringValue(value string) Value {
-	return Value{kind: KindString, num: uint64(len(value)), any: stringptr(unsafe.StringData(value))}
-}
-
-func timestampStringValue(t time.Time, spec *timestampSpec) Value {
-	return Value{kind: KindString, num: uint64(t.UnixNano()), any: spec}
+	return Value{num: uint64(len(value)), any: stringptr(unsafe.StringData(value))}
 }
 
 // IntValue returns a [Value] for an int.
@@ -115,22 +165,17 @@ func IntValue(v int) Value {
 
 // Int64Value returns a [Value] for an int64.
 func Int64Value(v int64) Value {
-	return Value{kind: KindInt64, num: uint64(v)}
-}
-
-// UintValue returns a [Value] for an uint.
-func UintValue(v uint) Value {
-	return Uint64Value(uint64(v))
+	return Value{num: uint64(v), any: KindInt64}
 }
 
 // Uint64Value returns a [Value] for a uint64.
 func Uint64Value(v uint64) Value {
-	return Value{kind: KindUint64, num: v}
+	return Value{num: v, any: KindUint64}
 }
 
 // Float64Value returns a [Value] for a floating-point number.
 func Float64Value(v float64) Value {
-	return Value{kind: KindFloat64, num: math.Float64bits(v)}
+	return Value{num: math.Float64bits(v), any: KindFloat64}
 }
 
 // BoolValue returns a [Value] for a bool.
@@ -139,50 +184,98 @@ func BoolValue(v bool) Value {
 	if v {
 		u = 1
 	}
-	return Value{kind: KindBool, num: u}
+	return Value{num: u, any: KindBool}
+}
+
+// ErrorValue returns a [Value] for an error, preserving [KindError] even when err is nil.
+func ErrorValue(err error) Value {
+	if err == nil {
+		return Value{any: KindError}
+	}
+	return Value{any: err}
 }
 
 type (
-	// Unexported version of *time.Location, just so we can store *time.Locations in
-	// Values. (No user-provided value has this type.)
-	timeLocation *time.Location
+	// use point for zero
+	timestamp struct {
+		layout   string
+		location *time.Location
+	}
 
-	// timeTime is for times where UnixNano is undefined.
-	timeTime time.Time
+	// timeTime is for zero times with custom layout or times where UnixNano is undefined.
+	timeTime struct {
+		t      time.Time
+		layout string
+	}
 )
 
-// TimeValue returns a [Value] for a [time.Time].
+var (
+	// 全局单例：0 次堆分配
+	localTimestamp = &timestamp{location: time.Local}
+	utcTimestamp   = &timestamp{location: time.UTC}
+)
+
+// TimeValue returns a [Value] for a [time.Time] using the handler's default time format.
 // It discards the monotonic portion.
 func TimeValue(v time.Time) Value {
+	return timeValue(v, "")
+}
+
+// FormatTimeValue returns a [Value] for a [time.Time] formatted with the given layout.
+// It discards the monotonic portion.
+func FormatTimeValue(v time.Time, layout string) Value {
+	return timeValue(v, layout)
+}
+
+func timeValue(v time.Time, layout string) Value {
 	if v.IsZero() {
-		// UnixNano on the zero time is undefined, so represent the zero time
-		// with a nil *time.Location instead. time.Time.Location method never
-		// returns nil, so a Value with any == timeLocation(nil) cannot be
-		// mistaken for any other Value, time.Time or otherwise.
-		return Value{kind: KindTime, any: timeLocation(nil)}
+		if layout == "" {
+			// UnixNano on the zero time is undefined, so represent the zero time
+			// with a typed nil *timestamp instead (0 alloc).
+			return Value{any: (*timestamp)(nil)}
+		}
+		return Value{any: timeTime{layout: layout}}
 	}
 	nsec := v.UnixNano()
 	t := time.Unix(0, nsec)
 	if v.Equal(t) {
-		// UnixNano correctly represents the time, so use a zero-alloc representation.
-		return Value{kind: KindTime, num: uint64(nsec), any: timeLocation(v.Location())}
+		return Value{
+			num: uint64(nsec),
+			any: getTimestamp(v.Location(), layout),
+		}
 	}
 	// Fall back to the general form.
 	// Strip the monotonic portion to match the other representation.
-	return Value{kind: KindTime, any: timeTime(v.Round(0))}
+	return Value{any: timeTime{t: v.Round(0), layout: layout}}
+}
+
+func getTimestamp(loc *time.Location, layout string) *timestamp {
+	if layout == "" {
+		switch loc {
+		case time.Local:
+			return localTimestamp
+		case time.UTC:
+			return utcTimestamp
+		}
+	}
+	// 慢路径：自定义 layout 或冷门时区
+	return &timestamp{
+		layout:   layout,
+		location: loc,
+	}
 }
 
 // DurationValue returns a [Value] for a [time.Duration].
 func DurationValue(v time.Duration) Value {
-	return Value{kind: KindDuration, num: uint64(v.Nanoseconds())}
+	return Value{num: uint64(v.Nanoseconds()), any: KindDuration}
 }
 
-// GroupValue returns a new [Value] for a list of Attrs.
+// GroupValue returns a new [Value] for a list of Fields.
 // The caller must not subsequently mutate the argument slice.
 func GroupValue(as ...Field) Value {
-	// Remove empty groups.
-	// It is simpler overall to do this at construction than
-	// to check each Group recursively for emptiness.
+	//Remove empty groups.
+	//It is simpler overall to do this at construction than
+	//to check each Group recursively for emptiness.
 	if n := countEmptyGroups(as); n > 0 {
 		as2 := make([]Field, 0, len(as)-n)
 		for _, a := range as {
@@ -192,23 +285,11 @@ func GroupValue(as ...Field) Value {
 		}
 		as = as2
 	}
-	return Value{kind: KindGroup, num: uint64(len(as)), any: groupptr(unsafe.SliceData(as))}
+	return groupValue(as)
 }
 
-type Source struct {
-	// Function is the package path-qualified function name containing the
-	// source line. If non-empty, this string uniquely identifies a single
-	// function in the program. This may be the empty string if not known.
-	Function string `json:"function"`
-	// File and Line are the file name and line number (1-based) of the source
-	// line. These may be the empty string and zero, respectively, if not known.
-	File string `json:"file"`
-	Line int    `json:"line"`
-}
-
-// SourceValue returns a [Value] for a [Source].
-func SourceValue(v *Source) Value {
-	return Value{kind: KindSource, any: v}
+func groupValue(as []Field) Value {
+	return Value{num: uint64(len(as)), any: groupptr(unsafe.SliceData(as))}
 }
 
 // countEmptyGroups returns the number of empty group values in its argument.
@@ -222,31 +303,14 @@ func countEmptyGroups(as []Field) int {
 	return n
 }
 
-// AnyValue returns a [Value] for the supplied value.
-//
-// If the supplied value is of type Value, it is returned
-// unmodified.
-//
-// Given a value of one of Go's predeclared string, bool, or
-// (non-complex) numeric types, AnyValue returns a Value of kind
-// [KindString], [KindBool], [KindUint64], [KindInt64], or [KindFloat64].
-// The width of the original numeric type is not preserved.
-//
-// Given a [time.Time] or [time.Duration] value, AnyValue returns a Value of kind
-// [KindTime] or [KindDuration]. The monotonic time is not preserved.
-//
-// For nil, or values of all other types, including named types whose
-// underlying type is numeric, AnyValue returns a value of kind [KindAny].
 func AnyValue(v any) Value {
 	switch v := v.(type) {
 	case string:
 		return StringValue(v)
-	case *Source:
-		return SourceValue(v)
 	case int:
-		return IntValue(v)
+		return Int64Value(int64(v))
 	case uint:
-		return UintValue(v)
+		return Uint64Value(uint64(v))
 	case int64:
 		return Int64Value(v)
 	case uint64:
@@ -275,26 +339,41 @@ func AnyValue(v any) Value {
 		return Float64Value(v)
 	case float32:
 		return Float64Value(float64(v))
+	case error:
+		return ErrorValue(v)
 	case []Field:
 		return GroupValue(v...)
 	case Value:
 		return v
-	case Valuer:
-		return ValuerValue(v)
+	case []slog.Attr:
+		return slogAttrsToGroupValue(v)
+	case slog.Attr:
+		return GroupValue(FromSlogAttr(v))
+	case slog.Value:
+		return FromSlogValue(v)
+	case Kind:
+		return Value{any: kind(v)}
 	default:
-		return Value{kind: KindAny, any: v}
+		return Value{any: v}
 	}
 }
 
 //////////////// Accessors
 
 // Any returns v's value as an any.
+
+// Any returns v's value as an any.
 func (v Value) Any() any {
 	switch v.Kind() {
 	case KindAny:
+		if k, ok := v.any.(kind); ok {
+			return Kind(k)
+		}
 		return v.any
-	case KindValuer:
+	case KindLogValuer, KindValuer:
 		return v.any
+	case KindError:
+		return v.error()
 	case KindGroup:
 		return v.group()
 	case KindInt64:
@@ -311,8 +390,10 @@ func (v Value) Any() any {
 		return v.duration()
 	case KindTime:
 		return v.time()
-	case KindSource:
-		return v.Source()
+	case KindCaller:
+		return v.Caller(0)
+	case KindStack:
+		return v.Stack()
 	default:
 		panic(fmt.Sprintf("bad kind: %s", v.Kind()))
 	}
@@ -322,33 +403,22 @@ func (v Value) Any() any {
 // the methods Int64, Float64, and so on, which panic if v is of the
 // wrong kind, String never panics.
 func (v Value) String() string {
-	if v.Kind() == KindString {
-		return v.str()
+	if sp, ok := v.any.(stringptr); ok {
+		return unsafe.String(sp, v.num)
 	}
 	var buf []byte
 	return string(v.append(buf))
 }
 
 func (v Value) str() string {
-	if t, layout, ok := v.timestamp(); ok {
-		return t.Format(layout)
-	}
 	return unsafe.String(v.any.(stringptr), v.num)
-}
-
-func (v Value) timestamp() (time.Time, string, bool) {
-	spec, ok := v.any.(*timestampSpec)
-	if !ok {
-		return time.Time{}, "", false
-	}
-	return time.Unix(0, int64(v.num)).In(spec.location), spec.layout, true
 }
 
 // Int64 returns v's value as an int64. It panics
 // if v is not a signed integer.
 func (v Value) Int64() int64 {
-	if v.Kind() != KindInt64 {
-		panic(fmt.Sprintf("Value kind is %s, not %s", v.Kind(), KindInt64))
+	if g, w := v.Kind(), KindInt64; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
 	}
 	return int64(v.num)
 }
@@ -356,8 +426,8 @@ func (v Value) Int64() int64 {
 // Uint64 returns v's value as a uint64. It panics
 // if v is not an unsigned integer.
 func (v Value) Uint64() uint64 {
-	if v.Kind() != KindUint64 {
-		panic(fmt.Sprintf("Value kind is %s, not %s", v.Kind(), KindUint64))
+	if g, w := v.Kind(), KindUint64; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
 	}
 	return v.num
 }
@@ -365,8 +435,8 @@ func (v Value) Uint64() uint64 {
 // Bool returns v's value as a bool. It panics
 // if v is not a bool.
 func (v Value) Bool() bool {
-	if v.Kind() != KindBool {
-		panic(fmt.Sprintf("Value kind is %s, not %s", v.Kind(), KindBool))
+	if g, w := v.Kind(), KindBool; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
 	}
 	return v.bool()
 }
@@ -378,9 +448,10 @@ func (v Value) bool() bool {
 // Duration returns v's value as a [time.Duration]. It panics
 // if v is not a time.Duration.
 func (v Value) Duration() time.Duration {
-	if v.Kind() != KindDuration {
-		panic(fmt.Sprintf("Value kind is %s, not %s", v.Kind(), KindDuration))
+	if g, w := v.Kind(), KindDuration; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
 	}
+
 	return v.duration()
 }
 
@@ -391,8 +462,8 @@ func (v Value) duration() time.Duration {
 // Float64 returns v's value as a float64. It panics
 // if v is not a float64.
 func (v Value) Float64() float64 {
-	if v.Kind() != KindFloat64 {
-		panic(fmt.Sprintf("Value kind is %s, not %s", v.Kind(), KindFloat64))
+	if g, w := v.Kind(), KindFloat64; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
 	}
 
 	return v.float()
@@ -405,95 +476,89 @@ func (v Value) float() float64 {
 // Time returns v's value as a [time.Time]. It panics
 // if v is not a time.Time.
 func (v Value) Time() time.Time {
-	if v.Kind() != KindTime {
-		panic(fmt.Sprintf("Value kind is %s, not %s", v.Kind(), KindTime))
+	if g, w := v.Kind(), KindTime; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
 	}
 	return v.time()
 }
 
-// See TimeValue to understand how times are represented.
+// FormatTime returns v's value as a [time.Time] and its associated layout string.
+// It panics if v is not a time.Time.
+func (v Value) FormatTime() (time.Time, string) {
+	if g, w := v.Kind(), KindTime; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
+	}
+	return v.timestamp()
+}
+
 func (v Value) time() time.Time {
+	t, _ := v.timestamp()
+	return t
+}
+
+// See TimeValue to understand how times are represented.
+func (v Value) timestamp() (time.Time, string) {
+	var t time.Time
+	var layout string
 	switch a := v.any.(type) {
-	case timeLocation:
-		if a == nil {
-			return time.Time{}
+	case *timestamp:
+		if a != nil {
+			t = time.Unix(0, int64(v.num)).In(a.location)
+			layout = a.layout
 		}
-		return time.Unix(0, int64(v.num)).In(a)
 	case timeTime:
-		return time.Time(a)
+		t = a.t
+		layout = a.layout
 	default:
 		panic(fmt.Sprintf("bad time type %T", v.any))
 	}
-}
-
-// Group returns v's value as a []Attr.
-// It panics if v's [Kind] is not [KindGroup].
-func (v Value) Group() []Field {
-	if v.Kind() != KindGroup {
-		panic(fmt.Sprintf("Value kind is %s, not %s", v.Kind(), KindGroup))
+	if layout == "" {
+		layout = DefaultTimeFormat()
 	}
-
-	return v.group()
+	return t, layout
 }
 
-func (v Value) group() []Field {
-	return unsafe.Slice(v.any.(groupptr), v.num)
-}
-
-// Valuer returns v's value as a LogValuer. It panics
+// LogValuer returns v's value as a LogValuer. It panics
 // if v is not a LogValuer.
-func (v Value) Valuer() Valuer {
-	valuer, ok := v.any.(Valuer)
-	if !ok {
-		panic(fmt.Sprintf("Value kind is %s, not %s", v.Kind(), KindValuer))
-	}
-	return valuer
+func (v Value) LogValuer() slog.LogValuer {
+	return v.any.(slog.LogValuer)
 }
 
-func (v Value) valuer() Valuer {
+// Valuer returns v's value as a Valuer. It panics
+// if v is not a Valuer.
+func (v Value) Valuer() Valuer {
 	return v.any.(Valuer)
 }
 
-func (v Value) Source() *Source {
-	if source, ok := v.any.(*Source); ok {
-		return source
+// Group returns v's value as a []Field.
+// It panics if v's [Kind] is not [KindGroup].
+func (v Value) Group() []Field {
+	if sp, ok := v.any.(groupptr); ok {
+		return unsafe.Slice((*Field)(sp), v.num)
 	}
-	if source, ok := v.callerSource(); ok {
-		return &source
-	}
-	panic(fmt.Sprintf("Value kind is %s, not %s", v.Kind(), KindSource))
+	panic("Group: bad kind")
 }
 
-func (v Value) source() *Source {
-	return v.Source()
+func (v Value) group() []Field {
+	return unsafe.Slice((*Field)(v.any.(groupptr)), v.num)
 }
 
-func (v Value) callerSource() (Source, bool) {
-	spec, ok := v.any.(*callerSpec)
-	if !ok {
-		return Source{}, false
+// Error returns v's value as an error. It panics if v is not an error.
+func (v Value) Error() error {
+	if g, w := v.Kind(), KindError; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
 	}
-	pc := uintptr(v.num)
-	fn := runtime.FuncForPC(pc)
-	if fn == nil {
-		return Source{}, true
-	}
-	file, line := fn.FileLine(pc)
-	if !spec.fullFilename {
-		idx := strings.LastIndexByte(file, '/')
-		if idx >= 0 {
-			if parent := strings.LastIndexByte(file[:idx], '/'); parent >= 0 {
-				file = file[parent+1:]
-			}
-		}
-	}
-	return Source{Function: fn.Name(), File: file, Line: line}, true
+	return v.error()
+}
+
+func (v Value) error() error {
+	err, _ := v.any.(error)
+	return err
 }
 
 //////////////// Other
 
-// Equal reports whether v and w represent the same Go value. KindAny values
-// use Go equality when comparable and deep equality otherwise.
+// Equal reports whether v and w represent the same Go value.
 func (v Value) Equal(w Value) bool {
 	k1 := v.Kind()
 	k2 := w.Kind()
@@ -501,7 +566,7 @@ func (v Value) Equal(w Value) bool {
 		return false
 	}
 	switch k1 {
-	case KindInt64, KindUint64, KindBool, KindDuration:
+	case KindInt64, KindUint64, KindBool, KindDuration, KindCaller, KindStack:
 		return v.num == w.num
 	case KindString:
 		return v.str() == w.str()
@@ -509,29 +574,12 @@ func (v Value) Equal(w Value) bool {
 		return v.float() == w.float()
 	case KindTime:
 		return v.time().Equal(w.time())
-	case KindAny:
-		vType, wType := reflect.TypeOf(v.any), reflect.TypeOf(w.any)
-		if vType != wType {
-			return false
-		}
-		if vType == nil {
-			return true
-		}
-		if vType.Comparable() {
-			return v.any == w.any
-		}
-		return reflect.DeepEqual(v.any, w.any)
-	case KindValuer:
-		return false
-		//return v.any == w.any // must panic on function
+	case KindAny, KindLogValuer, KindValuer:
+		return v.any == w.any // may panic if non-comparable
+	case KindError:
+		return v.error() == w.error()
 	case KindGroup:
 		return slices.EqualFunc(v.group(), w.group(), Field.Equal)
-	case KindSource:
-		vSource, wSource := v.Source(), w.Source()
-		if vSource == nil || wSource == nil {
-			return vSource == nil && wSource == nil
-		}
-		return *vSource == *wSource
 	default:
 		panic(fmt.Sprintf("bad kind: %s", k1))
 	}
@@ -545,8 +593,12 @@ func (v Value) isEmptyGroup() bool {
 	// We do not need to recursively examine the group's Attrs for emptiness,
 	// because GroupValue removed them when the group was constructed, and
 	// groups are immutable.
-	//return len(v.group()) == 0
-	return v.num == 0
+	return len(v.group()) == 0
+}
+
+func (v Value) appendTime(dst []byte) []byte {
+	t, layout := v.timestamp()
+	return t.AppendFormat(dst, layout)
 }
 
 // append appends a text representation of v to dst.
@@ -554,9 +606,6 @@ func (v Value) isEmptyGroup() bool {
 func (v Value) append(dst []byte) []byte {
 	switch v.Kind() {
 	case KindString:
-		if t, layout, ok := v.timestamp(); ok {
-			return t.AppendFormat(dst, layout)
-		}
 		return append(dst, v.str()...)
 	case KindInt64:
 		return strconv.AppendInt(dst, int64(v.num), 10)
@@ -569,213 +618,283 @@ func (v Value) append(dst []byte) []byte {
 	case KindDuration:
 		return append(dst, v.duration().String()...)
 	case KindTime:
-		return append(dst, v.time().String()...)
+		return v.appendTime(dst)
 	case KindGroup:
 		return fmt.Append(dst, v.group())
-	case KindSource:
-		source := v.Source()
-		if source == nil {
-			return append(dst, "<nil>"...)
-		}
-		return append(dst, source.String()...)
-	case KindAny, KindValuer:
+	case KindAny, KindLogValuer, KindValuer:
 		return fmt.Append(dst, v.any)
+	case KindError:
+		e := v.error()
+		if e != nil {
+			return append(dst, v.error().Error()...)
+		}
+		return append(dst, "<nil>"...)
+	case KindCaller:
+		return v.appendCaller(dst, 0)
+	case KindStack:
+		skip, nFrames := v.stackConfig()
+		return appendStack(dst, skip+1, nFrames)
 	default:
 		panic(fmt.Sprintf("bad kind: %s", v.Kind()))
 	}
 }
 
-const maxValuerValues = 100
+func stackValue(skip, nFrames int) Value {
+	skip = max(skip, 0)
+	nFrames = max(nFrames, 0)
+	packed := (uint64(uint32(nFrames)) << 32) | uint64(uint32(skip))
+	return Value{num: packed, any: KindStack}
+}
 
-// Resolve repeatedly calls Valuer on v while it implements [Valuer],
-// and returns the result.
-// If v resolves to a group, the group's attributes' values are not recursively
-// resolved.
-// If the number of Valuer calls exceeds a threshold, a Value containing an
-// error is returned.
-// Resolve's return value is guaranteed not to be of Kind [KindValuer].
-func (v Value) Resolve(ctx context.Context) (rv Value) {
+const fullFilenameMask = uint64(1) << 63
+
+func callerValue(skip int) Value {
+	if skip < 0 {
+		skip = 0
+	}
+	packed := uint64(skip)
+	return Value{
+		num: packed,
+		any: KindCaller,
+	}
+}
+
+func fullCallerValue(skip int) Value {
+	if skip < 0 {
+		skip = 0
+	}
+	packed := uint64(skip)
+	packed |= fullFilenameMask
+	return Value{
+		num: packed,
+		any: KindCaller,
+	}
+}
+
+func timestampValuer(layout string) Valuer {
+	ts := getTimestamp(time.Local, layout)
+	return ValuerFunc(func(context.Context) Value {
+		return Value{
+			num: uint64(time.Now().UnixNano()),
+			any: ts,
+		}
+	})
+}
+
+func (v Value) Caller(pc uintptr) slog.Source {
+	if g, w := v.Kind(), KindCaller; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
+	}
+	frame, ok := v.resolveCaller(pc, 1)
+	if !ok {
+		return slog.Source{File: "???", Line: 0}
+	}
+	return slog.Source{
+		Function: frame.Function,
+		File:     frame.File,
+		Line:     frame.Line,
+	}
+}
+
+// caller 从 v.num 的位打包整数中解出配置参数：
+//   - skip：用户希望额外跳过的业务封装层数（低 63 位）
+//   - fullFilename：是否保留完整文件路径，false 则仅保留短文件名（最高位）
+func (v Value) caller() (skip int, fullFilename bool) {
+	fullFilename = (v.num & fullFilenameMask) != 0
+	skip = int(v.num &^ fullFilenameMask)
+	return
+}
+
+func (v Value) appendCaller(dst []byte, pc uintptr) []byte {
+	frame, ok := v.resolveCaller(pc, 1)
+	if !ok {
+		return append(dst, "???:0"...)
+	}
+	dst = append(dst, frame.File...)
+	dst = append(dst, ':')
+	return strconv.AppendInt(dst, int64(frame.Line), 10)
+}
+
+// resolveCaller resolves the target stack frame from a pre-captured pc (when pc != 0)
+// or by walking the current call stack (when pc == 0).
+func (v Value) resolveCaller(pc uintptr, extraSkip int) (runtime.Frame, bool) {
+	skip, full := v.caller()
+
+	var pcs [1]uintptr
+	if pc != 0 {
+		pcs[0] = pc
+	} else {
+		if runtime.Callers(skip+extraSkip+2, pcs[:]) == 0 {
+			return runtime.Frame{}, false
+		}
+	}
+
+	frame, _ := runtime.CallersFrames(pcs[:]).Next()
+	if frame.File == "" && frame.Line == 0 && frame.Function == "" {
+		return runtime.Frame{}, false
+	}
+	if !full {
+		if idx := strings.LastIndexByte(frame.File, '/'); idx >= 0 {
+			frame.File = frame.File[idx+1:]
+		}
+	}
+	return frame, true
+}
+
+// Stack captures and formats the call stack according to the skip and max frame settings in v.
+// It panics if v's Kind is not [KindStack].
+func (v Value) Stack() []runtime.Frame {
+	if g, w := v.Kind(), KindStack; g != w {
+		panic(fmt.Sprintf("Value kind is %s, not %s", g, w))
+	}
+
+	skip, nFrames := v.stackConfig()
+	return stackFrames(skip+1, nFrames)
+}
+
+func (v Value) stackConfig() (skip, nFrames int) {
+	skip = int(uint32(v.num))
+	nFrames = int(uint32(v.num >> 32))
+	return skip, nFrames
+}
+
+// A Valuer is any Go value that can convert itself into a Value for logging.
+//
+// This mechanism may be used to defer expensive operations until they are
+// needed, or to expand a single value into a sequence of components.
+type Valuer interface {
+	LogValue(ctx context.Context) Value
+}
+
+type ValuerFunc func(ctx context.Context) Value
+
+func (f ValuerFunc) LogValue(ctx context.Context) Value {
+	return f(ctx)
+}
+
+func ValuerValue(v Valuer) Value {
+	if v == nil {
+		return Value{} // KindAny (nil)
+	}
+	return Value{any: v}
+}
+
+func logValuerValue(v slog.LogValuer) Value {
+	if v == nil {
+		return Value{}
+	}
+	return Value{any: v}
+}
+
+const maxLogValues = 100
+
+// Resolve repeatedly calls LogValue on v while it is [KindValuer] or [KindLogValuer].
+// Fast path avoids defer/recover overhead for all non-valuer kinds and allows inlining.
+func (v Value) Resolve(ctx context.Context) Value {
+	k := v.Kind()
+	if k != KindValuer && k != KindLogValuer {
+		return v
+	}
+	return v.resolve(ctx)
+}
+
+func (v Value) resolve(ctx context.Context) (rv Value) {
 	orig := v
 	defer func() {
 		if r := recover(); r != nil {
-			rv = AnyValue(fmt.Errorf("valuer panicked\n%s", stack(3, 5)))
+			rv = AnyValue(fmt.Errorf("LogValue panicked\n%s", appendStack(nil, 3, 5)))
 		}
 	}()
 
-	for i := 0; i < maxValuerValues; i++ {
-		if v.Kind() != KindValuer {
+	for i := 0; i < maxLogValues; i++ {
+		switch v.Kind() {
+		case KindValuer:
+			valuer := v.Valuer()
+			if valuer == nil {
+				return Value{}
+			}
+			v = valuer.LogValue(ctx)
+		case KindLogValuer:
+			lv := v.LogValuer()
+			if lv == nil {
+				return Value{}
+			}
+			v = FromSlogValue(lv.LogValue())
+		default:
 			return v
 		}
-		valuer := v.Valuer()
-		if valuer == nil {
-			return AnyValue(nil)
-		}
-		v = ResolveValuer(ctx, valuer)
 	}
-	err := fmt.Errorf("valuer called too many times on Value of type %T", orig.Any())
-	return AnyValue(err)
+	return AnyValue(fmt.Errorf("LogValue called too many times on Value of type %T", orig.Any()))
 }
 
-func stack(skip, nFrames int) string {
-	pcs := make([]uintptr, nFrames+1)
-	n := runtime.Callers(skip+1, pcs)
-	if n == 0 {
-		return "(no stack)"
+// capturePCs 是底层唯一的 runtime.Callers 入口：
+// nFrames > 0 时精确采集最多 nFrames 个 PC；nFrames <= 0 时起始 32 帧自动翻倍抓全。
+func capturePCs(skip, nFrames int) []uintptr {
+	if nFrames > 0 {
+		pcs := make([]uintptr, nFrames)
+		n := runtime.Callers(skip+2, pcs)
+		return pcs[:n]
 	}
-	frames := runtime.CallersFrames(pcs[:n])
-	var b strings.Builder
-	i := 0
+	pcs := make([]uintptr, 32)
+	for {
+		n := runtime.Callers(skip+2, pcs)
+		if n < len(pcs) {
+			return pcs[:n]
+		}
+		pcs = make([]uintptr, len(pcs)*2)
+	}
+}
+
+// stackFrames 复用 capturePCs 解析出 []runtime.Frame（供 Value.Stack 使用）
+func stackFrames(skip, nFrames int) []runtime.Frame {
+	pcs := capturePCs(skip+1, nFrames)
+	if len(pcs) == 0 {
+		return nil
+	}
+	frames := runtime.CallersFrames(pcs)
+	out := make([]runtime.Frame, 0, len(pcs))
 	for {
 		frame, more := frames.Next()
-		_, _ = fmt.Fprintf(&b, "called from %s (%s:%d)\n", frame.Function, frame.File, frame.Line)
+		out = append(out, frame)
 		if !more {
 			break
 		}
-		i++
-		if i >= nFrames {
-			_, _ = fmt.Fprintf(&b, "(rest of stack elided)\n")
+	}
+	return out
+}
+
+// appendStack 复用 capturePCs 直接将堆栈文本追加到 dst（供 Value.append 和 Resolve panic 恢复共用）
+func appendStack(dst []byte, skip, nFrames int) []byte {
+	pcs := capturePCs(skip+1, nFrames)
+	return appendStackPCs(dst, pcs, 0)
+}
+
+// appendStackFromPCs formats a pre-captured PC slice starting at skip (up to nFrames; <=0 means all).
+func appendStackFromPCs(dst []byte, pcs []uintptr, skip, nFrames int) []byte {
+	if skip >= len(pcs) {
+		return append(dst, "(no stack)"...)
+	}
+	return appendStackPCs(dst, pcs[skip:], nFrames)
+}
+
+func appendStackPCs(dst []byte, pcs []uintptr, nFrames int) []byte {
+	if len(pcs) == 0 {
+		return append(dst, "(no stack)"...)
+	}
+	frames := runtime.CallersFrames(pcs)
+	for i := 0; ; i++ {
+		frame, more := frames.Next()
+		if i > 0 {
+			dst = append(dst, '\n')
+		}
+		dst = append(dst, frame.Function...)
+		dst = append(dst, "\n\t"...)
+		dst = append(dst, frame.File...)
+		dst = append(dst, ':')
+		dst = strconv.AppendInt(dst, int64(frame.Line), 10)
+		if !more || (nFrames > 0 && i+1 >= nFrames) {
 			break
 		}
 	}
-	return b.String()
-}
-
-type Valuer func(ctx context.Context) Value
-
-func (v Valuer) String() string {
-	return "<Valuer>"
-}
-
-// ValuerValue return the function value on Valuer.
-func ValuerValue(valuer Valuer) Value {
-	return Value{kind: KindValuer, any: valuer}
-}
-
-func ResolveValuer(ctx context.Context, valuer Valuer) Value {
-	return valuer(ctx)
-}
-
-func Timestamp(layout string) Valuer {
-	spec := &timestampSpec{layout: layout, location: time.Local}
-	return func(ctx context.Context) Value {
-		return timestampStringValue(time.Now(), spec)
-	}
-}
-
-var callerDepthKey = struct{}{}
-
-var (
-	backgroundCallerDepthMinus1 context.Context = callerDepthContext{Context: context.Background(), depth: -1}
-	backgroundCallerDepthMinus2 context.Context = callerDepthContext{Context: context.Background(), depth: -2}
-)
-
-type callerDepthContext struct {
-	context.Context
-	depth int
-}
-
-func (c callerDepthContext) Value(key any) any {
-	if key == callerDepthKey {
-		return c.depth
-	}
-	return c.Context.Value(key)
-}
-
-// AddCallerDepth returns a context whose caller depth is adjusted by delta.
-// Logging wrappers should add one for each stack frame they introduce. A
-// negative delta can be used by adapters whose call path has fewer frames than
-// the standard Logger methods.
-func AddCallerDepth(ctx context.Context, delta int) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if delta == 0 {
-		return ctx
-	}
-	if ctx == context.Background() {
-		switch delta {
-		case -1:
-			return backgroundCallerDepthMinus1
-		case -2:
-			return backgroundCallerDepthMinus2
-		}
-	}
-	return callerDepthContext{Context: ctx, depth: callerDepth(ctx) + delta}
-}
-
-func callerDepth(ctx context.Context) int {
-	if ctx == nil {
-		return 0
-	}
-	depth, _ := ctx.Value(callerDepthKey).(int)
-	return depth
-}
-
-func mergeCallerDepth(callCtx, loggerCtx context.Context) context.Context {
-	if callCtx == nil {
-		callCtx = context.Background()
-	}
-	depth := callerDepth(loggerCtx)
-	if depth == 0 {
-		return callCtx
-	}
-	if callCtx == context.Background() {
-		return loggerCtx
-	}
-	return callerDepthContext{
-		Context: callCtx,
-		depth:   callerDepth(callCtx) + depth,
-	}
-}
-
-func (s *Source) String() string {
-	if s == nil {
-		return "<nil>"
-	}
-	var builder strings.Builder
-	if s.File != "" {
-		builder.WriteString(s.File)
-	}
-	if s.Line != 0 {
-		builder.WriteByte(':')
-		builder.WriteString(strconv.Itoa(s.Line))
-	}
-	return builder.String()
-}
-
-// Caller returns a Valuer that resolves to a Source from the current call stack.
-//
-// Depth is the base number of stack frames skipped from where the Valuer is
-// resolved, not a number relative to the application call to Logger. The
-// required base therefore depends on the logging path. Most Logger users should
-// use DefaultFields, whose caller depth is calibrated for Logger's APIs.
-// Logging wrappers should preserve that base and use AddCallerDepth to add one
-// for each wrapper frame they introduce.
-//
-// If full is true, Source.File contains the full filename. Otherwise it is
-// shortened to its final two path components.
-func Caller(depth int, full ...bool) Valuer {
-	fullFilename := false
-	if len(full) > 0 && full[0] {
-		fullFilename = true
-	}
-	spec := &callerSpec{fullFilename: fullFilename}
-	return func(ctx context.Context) Value {
-		skip := depth + callerDepth(ctx)
-		if skip < 0 {
-			skip = 0
-		}
-
-		var pcs [1]uintptr
-		if runtime.Callers(skip+1, pcs[:]) == 0 {
-			return SourceValue(nil)
-		}
-		// runtime.Callers returns a return PC. Move it into the call instruction
-		// so FuncForPC and FileLine identify the same frame as runtime.Caller.
-		pc := pcs[0]
-		if pc > 0 {
-			pc--
-		}
-		return Value{kind: KindSource, num: uint64(pc), any: spec}
-	}
+	return dst
 }

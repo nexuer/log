@@ -17,19 +17,20 @@ type textHandler struct {
 	handler *commonHandler
 }
 
-func Text(opts ...*HandlerOptions) Handler {
-	opt := new(HandlerOptions)
-	if len(opts) > 0 && opts[0] != nil {
-		opt = opts[0]
-	}
+// NewTextHandler returns a [Handler] that writes human-readable text records.
+func NewTextHandler(opts *HandlerOptions) Handler {
 	return &textHandler{
-		handler: newCommonHandler(false, *opt),
+		handler: newCommonHandler(opts, nil),
 	}
 }
 
-func (h *textHandler) WithFields(ctx context.Context, fields ...Field) Handler {
+func (h *textHandler) common() *commonHandler {
+	return h.handler
+}
+
+func (h *textHandler) WithFields(fields ...Field) Handler {
 	return &textHandler{
-		handler: h.handler.withFields(ctx, fields),
+		handler: h.handler.withFields(fields),
 	}
 }
 
@@ -39,8 +40,8 @@ func (h *textHandler) WithGroup(name string) Handler {
 	}
 }
 
-func (h *textHandler) Handle(ctx context.Context, w io.Writer, level Level, msg string, kvs ...any) error {
-	return h.handler.handle(ctx, w, level, msg, kvs...)
+func (h *textHandler) Handle(ctx context.Context, w io.Writer, r Record) error {
+	return h.handler.handle(ctx, w, r)
 }
 
 // byteSlice returns its argument as a []byte if the argument's
@@ -50,7 +51,6 @@ func byteSlice(a any) ([]byte, bool) {
 	if bs, ok := a.([]byte); ok {
 		return bs, true
 	}
-	// Like Printf's %s, we allow both the slice type and the byte element type to be named.
 	t := reflect.TypeOf(a)
 	if t != nil && t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 {
 		return reflect.ValueOf(a).Bytes(), true
@@ -62,34 +62,39 @@ func bytesToString(data []byte) string {
 	return unsafe.String(unsafe.SliceData(data), len(data))
 }
 
-func appendTextValue(s *handleState, v Value) error {
-	switch v.Kind() {
-	case KindSource:
-		if source, ok := v.callerSource(); ok {
-			appendTextSource(s, &source)
-		} else if v.any != nil {
-			appendTextSource(s, v.source())
+func appendTextValue(s *handleState, v Value, k Kind) error {
+	switch k {
+	case KindString:
+		s.appendString(v.str())
+	case KindTime:
+		s.appendTime(v)
+	case KindCaller:
+		s.appendCaller(v)
+	case KindStack:
+		s.appendStack(v)
+	case KindError:
+		if err := v.error(); err != nil {
+			s.appendString(err.Error())
 		} else {
 			_, _ = s.buf.WriteString("<nil>")
 		}
-	case KindString:
-		if t, layout, ok := v.timestamp(); ok {
-			s.appendTimestamp(t, layout)
-		} else {
-			s.appendString(v.str())
-		}
-	case KindTime:
-		s.appendTime(v.time())
 	case KindAny:
-		if e, ok := v.any.(error); ok {
-			if e != nil {
-				s.appendString(e.Error())
-			} else {
-				s.appendString("<nil>")
-			}
+		if v.any == nil {
+			_, _ = s.buf.WriteString("<nil>")
 			return nil
 		}
-
+		// 使用结构化匿名接口兼容 Go 1.21，同时自动命中 Go 1.24+ 的 encoding.TextAppender。
+		if ta, ok := v.any.(interface{ AppendText([]byte) ([]byte, error) }); ok {
+			buf := buffer.New()
+			defer buf.Free()
+			var err error
+			*buf, err = ta.AppendText(*buf)
+			if err != nil {
+				return err
+			}
+			s.appendString(bytesToString(buf.Bytes()))
+			return nil
+		}
 		if tm, ok := v.any.(encoding.TextMarshaler); ok {
 			data, err := tm.MarshalText()
 			if err != nil {
@@ -98,14 +103,12 @@ func appendTextValue(s *handleState, v Value) error {
 			s.appendString(bytesToString(data))
 			return nil
 		}
-
 		if bs, ok := byteSlice(v.any); ok {
-			// As of Go 1.19, this only allocates for strings longer than 32 bytes.
-			_, _ = s.buf.WriteString(strconv.Quote(string(bs)))
+			*s.buf = strconv.AppendQuote(*s.buf, bytesToString(bs))
 			return nil
 		}
 		if !appendTextSlice(s, v.any) {
-			appendTextAny(s, v.any)
+			appendTextAny(s, v.Any())
 		}
 	default:
 		*s.buf = v.append(*s.buf)
@@ -133,63 +136,57 @@ func appendTextSlice(s *handleState, value any) bool {
 
 	switch values := value.(type) {
 	case []int:
-		for i, value := range values {
+		for i, val := range values {
 			if i > 0 {
 				*formatted = append(*formatted, ' ')
 			}
-			*formatted = strconv.AppendInt(*formatted, int64(value), 10)
+			*formatted = strconv.AppendInt(*formatted, int64(val), 10)
 		}
 	case []int64:
-		for i, value := range values {
+		for i, val := range values {
 			if i > 0 {
 				*formatted = append(*formatted, ' ')
 			}
-			*formatted = strconv.AppendInt(*formatted, value, 10)
+			*formatted = strconv.AppendInt(*formatted, val, 10)
 		}
 	case []uint64:
-		for i, value := range values {
+		for i, val := range values {
 			if i > 0 {
 				*formatted = append(*formatted, ' ')
 			}
-			*formatted = strconv.AppendUint(*formatted, value, 10)
+			*formatted = strconv.AppendUint(*formatted, val, 10)
 		}
 	case []float64:
-		for i, value := range values {
+		for i, val := range values {
 			if i > 0 {
 				*formatted = append(*formatted, ' ')
 			}
-			*formatted = strconv.AppendFloat(*formatted, value, 'g', -1, 64)
+			*formatted = strconv.AppendFloat(*formatted, val, 'g', -1, 64)
 		}
 	case []bool:
-		for i, value := range values {
+		for i, val := range values {
 			if i > 0 {
 				*formatted = append(*formatted, ' ')
 			}
-			*formatted = strconv.AppendBool(*formatted, value)
+			*formatted = strconv.AppendBool(*formatted, val)
 		}
 	case []string:
-		for i, value := range values {
+		for i, val := range values {
 			if i > 0 {
 				*formatted = append(*formatted, ' ')
 			}
-			*formatted = append(*formatted, value...)
+			*formatted = append(*formatted, val...)
 		}
 	case []time.Time:
-		for i, value := range values {
+		for i, val := range values {
 			if i > 0 {
 				*formatted = append(*formatted, ' ')
 			}
-			*formatted = append(*formatted, value.String()...)
+			*formatted = append(*formatted, val.String()...)
 		}
 	}
 
 	*formatted = append(*formatted, ']')
 	s.appendString(bytesToString(*formatted))
 	return true
-}
-
-func appendTextSource(s *handleState, source *Source) {
-	_, _ = s.buf.WriteString(source.File)
-	_, _ = s.buf.WriteString(":")
-	*s.buf = strconv.AppendInt(*s.buf, int64(source.Line), 10)
 }
