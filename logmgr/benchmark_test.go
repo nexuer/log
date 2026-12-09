@@ -8,6 +8,53 @@ import (
 	"github.com/nexuer/log"
 )
 
+func BenchmarkPrinterDisabled(b *testing.B) {
+	m, err := newManager("app", nil, false,
+		WithWriter(io.Discard),
+		WithLevel(log.LevelInfo),
+	)
+	if err != nil {
+		b.Fatalf("newManager: %v", err)
+	}
+	defer m.close()
+
+	p := m.logger("order")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		p.Debug("order created")
+	}
+}
+
+func BenchmarkScopeLoggerLookup(b *testing.B) {
+	m, err := newManager("app", nil, false, WithWriter(io.Discard))
+	if err != nil {
+		b.Fatalf("newManager: %v", err)
+	}
+	defer m.close()
+
+	scope, _ := m.getScope()
+	_ = scope.Logger("order")
+
+	b.Run("Serial", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = scope.Logger("order")
+		}
+	})
+
+	b.Run("Parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				_ = scope.Logger("order")
+			}
+		})
+	})
+}
+
 func BenchmarkPrinter(b *testing.B) {
 	ctx := context.WithValue(context.Background(), ctxKey("req_id"), "req-123456")
 	reqIDField := log.Lazy("req_id", func(ctx context.Context) log.Value {
@@ -43,27 +90,23 @@ func BenchmarkPrinter(b *testing.B) {
 
 			b.Run("Info", func(b *testing.B) {
 				b.ReportAllocs()
+				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					p.Info("order created")
 				}
 			})
 
-			b.Run("WithContext_Bound_Info", func(b *testing.B) {
+			b.Run("WithContext", func(b *testing.B) {
 				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
-					bound.Info("order created")
-				}
-			})
-
-			b.Run("WithContext_PerCall_Info", func(b *testing.B) {
-				b.ReportAllocs()
+				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					p.WithContext(ctx).Info("order created")
 				}
 			})
 
-			b.Run("Parallel_WithContext_Bound_Info", func(b *testing.B) {
+			b.Run("WithContext_Parallel", func(b *testing.B) {
 				b.ReportAllocs()
+				b.ResetTimer()
 				b.RunParallel(func(pb *testing.PB) {
 					for pb.Next() {
 						bound.Info("order created")
@@ -72,31 +115,4 @@ func BenchmarkPrinter(b *testing.B) {
 			})
 		})
 	}
-}
-
-func BenchmarkScopeLoggerLookup(b *testing.B) {
-	m, err := newManager("app", nil, false, WithWriter(io.Discard))
-	if err != nil {
-		b.Fatalf("newManager: %v", err)
-	}
-	defer m.close()
-
-	scope, _ := m.getScope()
-	_ = scope.Logger("order")
-
-	b.Run("Serial", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = scope.Logger("order")
-		}
-	})
-
-	b.Run("Parallel", func(b *testing.B) {
-		b.ReportAllocs()
-		b.RunParallel(func(pb *testing.PB) {
-			for pb.Next() {
-				_ = scope.Logger("order")
-			}
-		})
-	})
 }

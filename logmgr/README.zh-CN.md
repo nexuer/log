@@ -120,10 +120,11 @@ go test -bench=. -benchmem -run='^$' ./logmgr
 
 | 场景 | 耗时 | 内存分配 |
 | :--- | ---: | ---: |
-| 获取已缓存的日志对象（`Scope.Logger`） | 15.56 ns/op | **0 allocs/op** |
-| Text · `p.Info(...)` | 414.4 ns/op | **0 allocs/op** |
-| Text · `p.WithContext(ctx).Info(...)` | 435.1 ns/op | **0 allocs/op** |
-| Text · 并发 `bound.Info(...)` | 110.9 ns/op | **0 allocs/op** |
-| JSON · `p.Info(...)` | 386.1 ns/op | **0 allocs/op** |
-| JSON · `bound.Info(...)` | 398.1 ns/op | **0 allocs/op** |
-| JSON · 并发 `bound.Info(...)` | 70.65 ns/op | **0 allocs/op** |
+| 禁用级别快速返回（`p.Debug(...)`） | 5.44 ns/op | **0 allocs/op** |
+| 获取已缓存的日志对象（`Scope.Logger`） | 15.13 ns/op | **0 allocs/op** |
+| Text · `p.Info(...)` | 429.8 ns/op | **0 allocs/op** |
+| Text · `p.WithContext(ctx).Info(...)` | 476.6 ns/op | **0 allocs/op** |
+| Text · 并发 `bound.Info(...)` | 107.8 ns/op | **0 allocs/op** |
+| JSON · `p.Info(...)` | 392.0 ns/op | **0 allocs/op** |
+| JSON · `p.WithContext(ctx).Info(...)` | 403.8 ns/op | **0 allocs/op** |
+| JSON · 并发 `bound.Info(...)` | 77.99 ns/op | **0 allocs/op** |
