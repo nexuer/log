@@ -123,8 +123,14 @@ func (c *config) writer(name string, current io.Writer) (io.Writer, string) {
 			FileMode:         mode,
 		}, newPath
 	case StdoutOutput:
+		if _, ok := current.(*log.FileWriter); ok {
+			return os.Stdout, "stdout"
+		}
 		return os.Stdout, ""
 	default:
+		if _, ok := current.(*log.FileWriter); ok {
+			return os.Stderr, "stderr"
+		}
 		return os.Stderr, ""
 	}
 }

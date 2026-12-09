@@ -65,9 +65,19 @@ logmgr.Init("app",
 )
 ```
 
-- 需要自定义输出（如单测）可使用 `WithWriter(w)`。
+- `WithWriter(w)` 可指定自定义 `io.Writer`（如单测中的 `bytes.Buffer`、`io.Discard` 或 `io.MultiWriter`）。设置非 `nil` 自定义 writer 后，**`WithOutput` 及所有 `WithFile*` 参数均不生效**（`WithLevel`、`WithFormat`、`WithFields`、`WithReplacer` 仍然生效）；传入 `WithWriter(nil)`、调用 `WithOutput(...)` 或通过 `--log-output` 可切回内置输出。
 - 使用 `logmgr.Get(name...)` / `logmgr.Lookup(name)` / `logmgr.Scopes()` 获取或查询已注册的作用域。
 - 使用 `logmgr.Remove(scope, loggers...)` 移除指定日志对象或作用域并关闭其文件句柄；进程退出前调用 `logmgr.Close()`。
+
+### 输出重定向提示
+
+涉及文件输出时，`logmgr` 会输出一条一次性 `INFO` 提示（`log output redirected to <target>`），不受当前 `WithLevel` 过滤影响：
+
+- 首次初始化即为 `FileOutput` → 提示输出到 `stderr`。
+- 从 `stderr` / `stdout` / 自定义 writer 切换到 `FileOutput` → 提示输出到切换前的 writer。
+- 文件路径发生变化（如修改 `WithFileDir`）→ 提示输出到旧文件末尾。
+- 从 `FileOutput` 切回 `stderr` 或 `stdout` → 提示输出到旧文件末尾。
+- `stderr` 与 `stdout` 之间互切、仅调整文件轮转参数（路径未变）、或切换到自定义 `WithWriter` 时不输出提示。
 
 ## 命令行参数
 
@@ -88,7 +98,17 @@ logmgr.Init("app",
   --log-set=db.format=text
 ```
 
-**优先级**：`默认值 < Init < Register < 全局 Flag < --log-set 全局 < --log-set 作用域`
+### 参数优先级
+
+配置按从低到高顺序覆盖：
+
+```text
+默认值 < Init < Register / Scope.Apply < 全局 Flag（--log-*） < --log-set 全局 < --log-set 作用域
+```
+
+- `Register` 注册的作用域会自动继承 `Init` 配置，仅覆盖自身显式传入的选项。
+- 命令行参数始终拥有最高优先级：即使运行时调用 `Scope.Apply(...)`，命令行中已显式指定的配置项仍会保持命令行值，未指定的配置项则按 `Apply` 更新。
+- `--log-output` 会覆盖代码中的 `WithWriter`（清除自定义 writer 并切回内置输出）。
 
 ## 性能测试
 

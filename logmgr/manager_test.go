@@ -555,3 +555,93 @@ func TestConcurrentHotReloadAndLogging(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestInitialFileOutputRedirectNoticeToStderr(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	origStderr := os.Stderr
+	os.Stderr = w
+	t.Cleanup(func() {
+		os.Stderr = origStderr
+		_ = w.Close()
+		_ = r.Close()
+	})
+
+	dir := t.TempDir()
+	m, err := newManager("app", nil, false,
+		WithLevel(log.LevelError),
+		WithOutput(FileOutput),
+		WithFileDir(dir),
+	)
+	if err != nil {
+		t.Fatalf("newManager: %v", err)
+	}
+	defer m.close()
+
+	_ = w.Close()
+	os.Stderr = origStderr
+
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	want := "log output redirected to " + filepath.Join(dir, "app.log")
+	if !strings.Contains(string(out), want) {
+		t.Fatalf("stderr = %q, want substring %q", string(out), want)
+	}
+
+	// Switch file A -> file B: notice written to file A.
+	dir2 := t.TempDir()
+	scope, _ := m.getScope()
+	scope.Apply(WithFileDir(dir2))
+	fileABytes, err := os.ReadFile(filepath.Join(dir, "app.log"))
+	if err != nil {
+		t.Fatalf("read file A: %v", err)
+	}
+	wantB := "log output redirected to " + filepath.Join(dir2, "app.log")
+	if !strings.Contains(string(fileABytes), wantB) {
+		t.Fatalf("file A = %q, want substring %q", string(fileABytes), wantB)
+	}
+
+	// Switch file B -> stderr: notice written to file B.
+	scope.Apply(WithOutput(StderrOutput))
+	fileBBytes, err := os.ReadFile(filepath.Join(dir2, "app.log"))
+	if err != nil {
+		t.Fatalf("read file B: %v", err)
+	}
+	if !strings.Contains(string(fileBBytes), "log output redirected to stderr") {
+		t.Fatalf("file B = %q, want redirect to stderr notice", string(fileBBytes))
+	}
+
+	// Switch stderr -> stdout: no redirect notice should be emitted to stderr.
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stderr = w2
+	scope.Apply(WithOutput(StdoutOutput))
+	_ = w2.Close()
+	os.Stderr = origStderr
+	stderrOut, err := io.ReadAll(r2)
+	_ = r2.Close()
+	if err != nil {
+		t.Fatalf("ReadAll stderr: %v", err)
+	}
+	if len(stderrOut) != 0 {
+		t.Fatalf("expected no redirect notice on stderr->stdout, got %q", string(stderrOut))
+	}
+
+	// Switch file C -> stdout: notice written to file C.
+	dir3 := t.TempDir()
+	scope.Apply(WithOutput(FileOutput), WithFileDir(dir3))
+	scope.Apply(WithOutput(StdoutOutput))
+	fileCBytes, err := os.ReadFile(filepath.Join(dir3, "app.log"))
+	if err != nil {
+		t.Fatalf("read file C: %v", err)
+	}
+	if !strings.Contains(string(fileCBytes), "log output redirected to stdout") {
+		t.Fatalf("file C = %q, want redirect to stdout notice", string(fileCBytes))
+	}
+}

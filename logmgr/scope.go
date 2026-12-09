@@ -3,6 +3,7 @@ package logmgr
 import (
 	"fmt"
 	"io"
+	"os"
 	"sync"
 
 	"github.com/nexuer/log"
@@ -138,11 +139,14 @@ func (m *managedLogger) apply(name string, cfg *config, syncDefault bool) {
 	}
 
 	w, redirected := cfg.writer(name, oldWriter)
-	if redirected != "" && oldWriter != nil {
+	if redirected != "" {
+		noticeWriter := oldWriter
+		if noticeWriter == nil {
+			noticeWriter = os.Stderr
+		}
 		log.New(
-			log.WithWriter(oldWriter),
+			log.WithWriter(noticeWriter),
 			log.WithHandler(h),
-			log.WithLevel(*cfg.Level),
 		).Infof("log output redirected to %s", redirected)
 	}
 

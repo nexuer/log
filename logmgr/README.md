@@ -65,9 +65,19 @@ logmgr.Init("app",
 )
 ```
 
-- Use `WithWriter(w)` to write to a custom `io.Writer` (e.g., in tests).
+- `WithWriter(w)` writes directly to a custom `io.Writer` (e.g., `bytes.Buffer`, `io.Discard`, or `io.MultiWriter`). While a non-nil custom writer is active, `WithOutput` and all `WithFile*` options do not take effect (level, format, fields, and replacer still apply). Clear it with `WithWriter(nil)`, `WithOutput(...)`, or `--log-output`.
 - Use `logmgr.Get(name...)` / `logmgr.Lookup(name)` / `logmgr.Scopes()` to inspect or update registered scopes.
 - Use `logmgr.Remove(scope, loggers...)` to remove loggers or scopes and close their file outputs; call `logmgr.Close()` on shutdown.
+
+### Output Redirect Notice
+
+When file output is involved, `logmgr` emits a one-time `INFO` notice (`log output redirected to <target>`) regardless of the configured log level:
+
+- Initialized directly with `FileOutput` → written to `stderr`.
+- Switched from `stderr` / `stdout` / custom writer to `FileOutput` → written to the previous writer.
+- Switched from one log file path to another (e.g. changing `WithFileDir`) → written to the previous file.
+- Switched from `FileOutput` back to `stderr` or `stdout` → written to the previous file.
+- Switching between `stderr` and `stdout`, changing only file rotation options without changing the path, or switching to a custom `WithWriter` does not emit a notice.
 
 ## CLI Flags
 
@@ -88,7 +98,17 @@ Register flags with `logmgr.AddFlags(fs)` and parse before `Init`:
   --log-set=db.format=text
 ```
 
-**Precedence**: `Defaults < Init < Register < Global Flags < --log-set (global) < --log-set (scope)`
+### Precedence
+
+Configuration options are resolved from lowest to highest priority:
+
+```text
+Defaults < Init < Register / Scope.Apply < Global Flags (--log-*) < --log-set (global) < --log-set (scope)
+```
+
+- Every `Register` inherits `Init` options and overrides only the fields it specifies.
+- CLI flags always have the highest priority: even when calling `Scope.Apply(...)` at runtime, any option explicitly set via CLI flags stays pinned to the flag value, while unset options are updated by `Apply`.
+- `--log-output` overrides `WithWriter` (clearing the custom writer).
 
 ## Performance
 
